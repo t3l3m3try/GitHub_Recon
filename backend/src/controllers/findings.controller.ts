@@ -4,6 +4,66 @@ import { scopeFor } from '../middleware/auth.middleware';
 import { logger } from '../utils/logger';
 import { getMacroCategory } from '../utils/macroCategories';
 import { SECRET_PATTERNS } from '../utils/patterns';
+import { recountScanTotals } from '../services/scanTotals.service';
+
+/**
+ * Ids of in-scope findings where at least one committer's email belongs to the
+ * domain that was scanned: user@fao.org or user@hq.fao.org for a scan of fao.org.
+ *
+ * Prisma can't compare a column with a column of a related table, so this runs
+ * as SQL. It compares the email's tail with the domain name exactly (no LIKE),
+ * so characters such as '_' in a name can't act as wildcards. Tenant isolation
+ * is applied inside the query, and the caller still ANDs the result with the
+ * scoped Prisma filter.
+ */
+async function findingIdsWithSameDomainCommitter(scope: ReturnType<typeof scopeFor>): Promise<string[]> {
+  const isUnscoped = scope.unscoped ? 1 : 0;
+  const orgId = scope.orgId ?? '';
+  const rows = await prisma.$queryRaw<Array<{ id: string }>>`
+    SELECT f.id
+    FROM "Finding" f
+    JOIN "Scan" s ON s.id = f."scanId"
+    JOIN "Domain" d ON d.id = s."domainId"
+    WHERE (${isUnscoped} = 1 OR d."orgId" = ${orgId})
+      AND (
+        lower(substr(f."committerEmail", -length(d.name) - 1)) IN ('@' || lower(d.name), '.' || lower(d.name))
+        OR EXISTS (
+          SELECT 1 FROM "FindingCommitter" c
+          WHERE c."findingId" = f.id
+            AND lower(substr(c.email, -length(d.name) - 1)) IN ('@' || lower(d.name), '.' || lower(d.name))
+        )
+      )
+  `;
+  return rows.map(r => r.id);
+}
+
+/**
+ * Optional time window on GET /api/findings.
+ *   dateField = 'detected' (Finding.createdAt, default) | 'modified' (Finding.commitDate,
+ *               the last commit that touched the file)
+ *   dateFrom / dateTo = ISO timestamps, either one optional, both inclusive.
+ * Returns a Prisma condition, null when no window was requested, or an error message.
+ */
+function buildDateFilter(query: Request['query']): { condition: any } | { error: string } | null {
+  const { dateField, dateFrom, dateTo } = query;
+  if (!dateFrom && !dateTo) return null;
+
+  const field = dateField === 'modified' ? 'commitDate' : dateField === undefined || dateField === 'detected' ? 'createdAt' : null;
+  if (!field) return { error: "dateField must be 'detected' or 'modified'" };
+
+  const range: { gte?: Date; lte?: Date } = {};
+  for (const [key, raw] of [['gte', dateFrom], ['lte', dateTo]] as const) {
+    if (!raw) continue;
+    const parsed = new Date(String(raw));
+    if (Number.isNaN(parsed.getTime())) return { error: `Invalid date: ${String(raw).slice(0, 40)}` };
+    range[key] = parsed;
+  }
+  if (range.gte && range.lte && range.gte > range.lte) {
+    return { error: 'dateFrom must be before dateTo' };
+  }
+
+  return { condition: { [field]: range } };
+}
 
 // Cache for mapping macro category IDs to active secret types
 let macroCategoryTypesMap: Record<string, string[]> | null = null;
@@ -155,6 +215,21 @@ export async function getFindings(req: Request, res: Response) {
       where.scanId = scanId as string;
     }
 
+    const dateFilter = buildDateFilter(req.query);
+    if (dateFilter && 'error' in dateFilter) {
+      return res.status(400).json({ error: dateFilter.error });
+    }
+    if (dateFilter) {
+      where.AND = [...(where.AND || []), dateFilter.condition];
+    }
+
+    // committerInDomain=true → only findings committed by someone with an
+    // email on the scanned domain (an insider), e.g. *@fao.org for fao.org.
+    if (req.query.committerInDomain === 'true') {
+      const ids = await findingIdsWithSameDomainCommitter(scope);
+      where.AND = [...(where.AND || []), { id: { in: ids } }];
+    }
+
     const skip = (pageNum - 1) * limitNum;
 
     const [findings, total] = await Promise.all([
@@ -271,6 +346,10 @@ export async function updateFinding(req: Request, res: Response) {
       }
     });
 
+    if (falsePositive !== undefined && falsePositive !== finding.falsePositive) {
+      await recountScanTotals([finding.scanId]);
+    }
+
     logger.info(`Finding updated: ${id}`);
 
     res.json(updated);
@@ -301,7 +380,7 @@ export async function bulkUpdateFindings(req: Request, res: Response) {
     const scope = scopeFor(req);
     const findings = await prisma.finding.findMany({
       where: { id: { in: findingIds }, ...scope.finding },
-      select: { id: true }
+      select: { id: true, scanId: true }
     });
 
     if (findings.length !== findingIds.length) {
@@ -324,6 +403,10 @@ export async function bulkUpdateFindings(req: Request, res: Response) {
       where: { id: { in: findings.map(f => f.id) } },
       data: allowed
     });
+
+    if (allowed.falsePositive !== undefined) {
+      await recountScanTotals(findings.map(f => f.scanId));
+    }
 
     logger.info(`Bulk updated ${result.count} findings`);
 
@@ -450,10 +533,14 @@ export async function getStatistics(req: Request, res: Response) {
     }
 
     const scope = scopeFor(req);
-    const baseWhere: any = { ...scope.finding };
+    // Everything in scope, triaged or not — only used to count false positives.
+    const scopedWhere: any = { ...scope.finding };
     if (domain) {
-      baseWhere.scan = { ...(baseWhere.scan ?? {}), domain: { ...(baseWhere.scan?.domain ?? {}), name: domain as string } };
+      scopedWhere.scan = { ...(scopedWhere.scan ?? {}), domain: { ...(scopedWhere.scan?.domain ?? {}), name: domain as string } };
     }
+    // Every other statistic leaves out findings triaged as false positives:
+    // a discarded CRITICAL must not count as critical anywhere.
+    const baseWhere: any = { ...scopedWhere, falsePositive: false };
 
     // Cross-org breakdown for a super admin viewing every organization at
     // once. Finding has no direct orgId (org is reached via scan -> domain),
@@ -464,7 +551,9 @@ export async function getStatistics(req: Request, res: Response) {
     // Optimized queries:
     // 1. Group-by for criticality, types, top repositories, top files, top committers, top emails
     // 2. Fast SQL COUNT(DISTINCT) for unique files, repos, committers, and emails
-    const targetOrgId = req.user?.orgId ?? '';
+    // scope.orgId, not req.user.orgId: a super admin filtering by organization
+    // has no org of their own, so the latter would match nothing.
+    const targetOrgId = scope.orgId ?? '';
     const targetDomain = (domain as string) ?? '';
     const isUnscoped = scope.unscoped ? 1 : 0;
     const hasDomain = domain ? 1 : 0;
@@ -488,7 +577,7 @@ export async function getStatistics(req: Request, res: Response) {
         _count: true
       }),
       prisma.finding.count({ where: { ...baseWhere, verified: true } }),
-      prisma.finding.count({ where: { ...baseWhere, falsePositive: true } }),
+      prisma.finding.count({ where: { ...scopedWhere, falsePositive: true } }),
       prisma.finding.groupBy({
         by: ['primaryType'],
         where: baseWhere,
@@ -531,7 +620,8 @@ export async function getStatistics(req: Request, res: Response) {
         FROM "Finding" f
         JOIN "Scan" s ON s.id = f."scanId"
         JOIN "Domain" d ON d.id = s."domainId"
-        WHERE (${isUnscoped} = 1 OR d."orgId" = ${targetOrgId})
+        WHERE NOT f."falsePositive"
+          AND (${isUnscoped} = 1 OR d."orgId" = ${targetOrgId})
           AND (${hasDomain} = 0 OR d.name = ${targetDomain})
       `,
       // High-performance SQL COUNT(DISTINCT) for unique email addresses
@@ -543,6 +633,7 @@ export async function getStatistics(req: Request, res: Response) {
         JOIN "Scan" s ON s.id = f."scanId"
         JOIN "Domain" d ON d.id = s."domainId"
         WHERE sec.type = 'EMAIL'
+          AND NOT f."falsePositive"
           AND (${isUnscoped} = 1 OR d."orgId" = ${targetOrgId})
           AND (${hasDomain} = 0 OR d.name = ${targetDomain})
       `,
@@ -557,6 +648,7 @@ export async function getStatistics(req: Request, res: Response) {
             JOIN "Domain" d ON d."orgId" = o.id
             JOIN "Scan" s ON s."domainId" = d.id
             JOIN "Finding" f ON f."scanId" = s.id
+            WHERE NOT f."falsePositive"
             GROUP BY o.id, o.name, o.slug
             ORDER BY total DESC
           `
@@ -629,3 +721,31 @@ export async function getStatistics(req: Request, res: Response) {
   }
 }
 
+
+/**
+ * Committer emails seen on findings in scope, most frequent first — feeds the
+ * committer filter's suggestions on the Findings page.
+ * GET /api/findings/committers
+ */
+export async function getCommitters(req: Request, res: Response) {
+  try {
+    const scope = scopeFor(req);
+    const where: any = { ...scope.finding, committerEmail: { not: null } };
+    if (req.query.domain) {
+      where.scan = { ...(where.scan ?? {}), domain: { ...(where.scan?.domain ?? {}), name: String(req.query.domain) } };
+    }
+
+    const rows = await prisma.finding.groupBy({
+      by: ['committerEmail'],
+      where,
+      _count: { id: true },
+      orderBy: { _count: { id: 'desc' } },
+      take: 500,
+    });
+
+    res.json(rows.map(r => ({ email: r.committerEmail, count: r._count.id })));
+  } catch (error: any) {
+    logger.error('Error fetching committers:', error);
+    res.status(500).json({ error: 'Failed to fetch committers' });
+  }
+}

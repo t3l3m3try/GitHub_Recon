@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { domainAPI, scanAPI, Domain, Scan } from '../lib/api';
-import { Plus, Play, Trash2, Clock, CheckCircle, Square, RefreshCw, Loader2, Building2 } from 'lucide-react';
-import { useOrgFilter } from '../contexts/OrgFilterContext';
+import { domainAPI, scanAPI, Domain, Scan, describeScanGaps } from '../lib/api';
+import { Plus, Play, Trash2, Clock, CheckCircle, Square, RefreshCw, Loader2, Building2, AlertTriangle } from 'lucide-react';
+import { useOrgFilter, ORGANIZATIONS_QUERY_KEY } from '../contexts/OrgFilterContext';
 
 export default function Domains() {
   const queryClient = useQueryClient();
@@ -29,7 +29,7 @@ export default function Domains() {
     },
     refetchInterval: (query) => {
       const data = query.state.data as any;
-      const hasRunning = data?.scans?.some((s: any) => s.status === 'RUNNING' || s.status === 'QUEUED');
+      const hasRunning = data?.scans?.some((s: any) => s.status === 'RUNNING' || s.status === 'QUEUED' || s.isRetrying);
       return hasRunning ? 5000 : false;
     },
   });
@@ -49,6 +49,8 @@ export default function Domains() {
       domainAPI.create(data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['domains'] });
+      // Organization domain counts and limits change with every add/delete.
+      queryClient.invalidateQueries({ queryKey: ORGANIZATIONS_QUERY_KEY });
       setShowAddModal(false);
       setNewDomain({ name: '', scanFrequency: 'manual', orgId: '' });
     },
@@ -58,12 +60,22 @@ export default function Domains() {
     mutationFn: (id: string) => domainAPI.delete(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['domains'] });
+      // Organization domain counts and limits change with every add/delete.
+      queryClient.invalidateQueries({ queryKey: ORGANIZATIONS_QUERY_KEY });
     },
   });
 
   const scanMutation = useMutation({
     mutationFn: (domainId: string) => scanAPI.create({ domainId }),
     onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['scans'] });
+      queryClient.invalidateQueries({ queryKey: ['active-scans'] });
+    },
+  });
+
+  const retryMutation = useMutation({
+    mutationFn: (scanId: string) => scanAPI.retryIncomplete(scanId),
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ['scans'] });
       queryClient.invalidateQueries({ queryKey: ['active-scans'] });
     },
@@ -100,7 +112,7 @@ export default function Domains() {
 
   const isDomainScanning = (domainId: string): boolean => {
     const scan = domainScanMap[domainId];
-    return scan?.status === 'RUNNING' || scan?.status === 'QUEUED';
+    return scan?.status === 'RUNNING' || scan?.status === 'QUEUED' || !!scan?.isRetrying;
   };
 
   const getLatestScan = (domainId: string): Scan | undefined => {
@@ -113,6 +125,7 @@ export default function Domains() {
       case 'code': return 'Code Search';
       case 'commits': return 'Commit Search';
       case 'issues': return 'Issue Search';
+      case 'retry': return 'Retrying Incomplete';
       case 'complete': return 'Finalizing';
       default: return phase;
     }
@@ -250,6 +263,45 @@ export default function Domains() {
                         <span className="text-red-400 font-bold">{latestScan.criticalCount} critical</span>
                       )}
                     </div>
+                    {describeScanGaps(latestScan) && (
+                      <div className="mt-2 text-xs text-amber-400">
+                        <div className="flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 mt-px shrink-0" />
+                          <span>
+                            Incomplete: {describeScanGaps(latestScan)}.{' '}
+                            {(latestScan.incompleteDetails?.length ?? 0) > 0
+                              ? 'Retry them to add the missing results to this scan.'
+                              : 'Run the scan again to cover them.'}
+                          </span>
+                        </div>
+                        {(latestScan.incompleteDetails?.length ?? 0) > 0 && (
+                          <>
+                            <ul className="mt-1.5 ml-5 space-y-0.5 text-gray-400">
+                              {latestScan.incompleteDetails!.map((q) => (
+                                <li key={q.id}>{q.label}</li>
+                              ))}
+                            </ul>
+                            <button
+                              onClick={() => retryMutation.mutate(latestScan.id)}
+                              disabled={retryMutation.isPending}
+                              className="mt-2 btn flex items-center space-x-1 text-xs py-1 px-2 bg-amber-500/10 text-amber-300 border border-amber-500/40 hover:border-amber-400 transition-all"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>
+                                {retryMutation.isPending && retryMutation.variables === latestScan.id
+                                  ? 'Starting...'
+                                  : `Retry ${latestScan.incompleteDetails!.length === 1 ? 'incomplete query' : `${latestScan.incompleteDetails!.length} incomplete queries`}`}
+                              </span>
+                            </button>
+                            {retryMutation.isError && retryMutation.variables === latestScan.id && (
+                              <div className="mt-1 text-red-400">
+                                {(retryMutation.error as any)?.response?.data?.error ?? 'Could not start the retry.'}
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -258,6 +310,9 @@ export default function Domains() {
                     <div className="text-red-400 text-xs uppercase tracking-wider" >
                       Last scan failed
                     </div>
+                    {latestScan.errorMessage && (
+                      <div className="text-gray-400 text-xs mt-1">{latestScan.errorMessage}</div>
+                    )}
                   </div>
                 )}
 
@@ -284,7 +339,7 @@ export default function Domains() {
                       className="flex-1 btn flex items-center justify-center space-x-1 bg-gradient-to-r from-purple-500/20 to-magenta-500/20 text-purple-300 border border-purple-500/50 hover:border-purple-400 transition-all"
                     >
                       <Square className="w-4 h-4" />
-                      <span>{cancelMutation.isPending ? 'Stopping...' : 'Stop Scan'}</span>
+                      <span>{cancelMutation.isPending ? 'Stopping...' : latestScan?.isRetrying ? 'Stop Retry' : 'Stop Scan'}</span>
                     </button>
                   ) : (
                     <button

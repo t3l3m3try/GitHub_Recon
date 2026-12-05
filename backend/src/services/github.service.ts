@@ -106,10 +106,141 @@ const MAX_BLOB_CACHE_SIZE = 1000;
 const GLOBAL_COMMIT_DETAILS_CACHE = new Map<string, FileCommitDetails>();
 const MAX_COMMIT_CACHE_SIZE = 2000;
 
+// Transient-failure handling. A dropped connection, a laptop waking from sleep
+// or a GitHub 5xx should not cost a query: each request is retried with
+// exponential backoff (2s, 4s, 8s, 16s ≈ 30s of waiting), which rides out a
+// Wi-Fi reconnect. Each attempt is capped so a socket that died during sleep
+// cannot hang the scan.
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_TRANSIENT_RETRIES = 4;
+const RETRY_BASE_DELAY_MS = 2_000;
+
+// Rate limits are waited out rather than lost: GitHub says how long to wait
+// ("try again in 191s", Retry-After, or X-RateLimit-Reset) and the request is
+// retried after that, up to MAX_RATE_LIMIT_RETRIES times. A single wait is
+// capped so a bogus header cannot stall a scan forever; the core API's hourly
+// quota can legitimately need close to an hour.
+const MAX_RATE_LIMIT_RETRIES = 8;
+const DEFAULT_RATE_LIMIT_WAIT_MS = 60_000;
+const MAX_RATE_LIMIT_WAIT_MS = 65 * 60_000;
+const RATE_LIMIT_WAIT_MARGIN_MS = 1_000;
+
+/** Thrown out of a wait (or request) when the scan it belongs to is cancelled. */
+export const SCAN_CANCELLED = 'SCAN_CANCELLED';
+
+const TRANSIENT_ERROR_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND',
+  'EAI_AGAIN', 'ENETUNREACH', 'ENETDOWN', 'EHOSTUNREACH', 'EPIPE',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+]);
+
+/**
+ * True when an error means "GitHub could not answer right now" rather than
+ * "GitHub rejected this request". Octokit wraps fetch-level failures (no
+ * network, DNS, reset socket, timeout) as RequestError with status 500, so
+ * any 5xx counts, as does 408 (GitHub's search timing out on its side).
+ * 403/429 rate limits are not transient here: they have their own
+ * wait-for-reset handling (see getRateLimitWaitMs).
+ */
+export function isTransientGitHubError(error: any): boolean {
+  if (!error) return false;
+  if (error.message === SCAN_CANCELLED) return false;
+  if (error.name === 'AbortError' || error.name === 'TimeoutError') return true;
+  // Octokit errors (HttpError) carry a status; reading their deprecated
+  // `.code` getter only prints a warning, so decide on status alone.
+  if (typeof error.status === 'number') return error.status >= 500 || error.status === 408;
+  const code = error.code ?? error.cause?.code;
+  return typeof code === 'string' && TRANSIENT_ERROR_CODES.has(code);
+}
+
+/**
+ * How long GitHub asked us to wait before retrying, or null when the error is
+ * not a rate limit (a 403 for a private repo or a blocked file is a refusal,
+ * not throttling, and is never retried).
+ *
+ * Sources, in order: the "try again in Ns" message the search API sends for
+ * its secondary limits, the Retry-After header, and X-RateLimit-Reset when
+ * the primary quota is exhausted. A rate-limit message without any of these
+ * waits a default minute.
+ */
+export function getRateLimitWaitMs(error: any, now: number = Date.now()): number | null {
+  if (!error || (error.status !== 403 && error.status !== 429)) return null;
+  const headers = error.response?.headers ?? {};
+  const message = String(error.message ?? '');
+
+  const candidates: number[] = [];
+  const askedSeconds = /try again in ([\d.]+)\s*s/i.exec(message)?.[1];
+  if (askedSeconds) candidates.push(parseFloat(askedSeconds) * 1000);
+  const retryAfter = Number(headers['retry-after']);
+  if (Number.isFinite(retryAfter) && retryAfter > 0) candidates.push(retryAfter * 1000);
+  const reset = Number(headers['x-ratelimit-reset']);
+  if (String(headers['x-ratelimit-remaining']) === '0' && Number.isFinite(reset)) {
+    candidates.push(reset * 1000 - now);
+  }
+
+  if (candidates.length === 0) {
+    if (!/rate limit|abuse|try again/i.test(message)) return null;
+    candidates.push(DEFAULT_RATE_LIMIT_WAIT_MS);
+  }
+  const wait = Math.max(0, ...candidates) + RATE_LIMIT_WAIT_MARGIN_MS;
+  return Math.min(wait, MAX_RATE_LIMIT_WAIT_MS);
+}
+
+/** True for a rate limit that is still in force after every retry. */
+export function isRateLimitError(error: any): boolean {
+  return getRateLimitWaitMs(error) !== null;
+}
+
+/**
+ * Why a GitHub request ultimately failed, in words a scan can report.
+ * Used to tell the user why a query is incomplete.
+ */
+export type GitHubFailureReason = 'rate_limited' | 'timeout' | 'unreachable' | 'error';
+
+export function classifyGitHubFailure(error: any): GitHubFailureReason {
+  if (isRateLimitError(error)) return 'rate_limited';
+  if (error?.status === 408 || error?.name === 'TimeoutError') return 'timeout';
+  if (isTransientGitHubError(error)) return 'unreachable';
+  return 'error';
+}
+
+/** A search reply without an items array (seen from GitHub under load). */
+class MalformedSearchResponseError extends Error {
+  status = 502; // counted as transient, so it is retried like any 5xx
+  constructor(url: string) {
+    super(`GitHub returned a search response without results (${url})`);
+    this.name = 'MalformedSearchResponseError';
+  }
+}
+
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+  if (signal?.aborted) return reject(new Error(SCAN_CANCELLED));
+  const onAbort = () => { clearTimeout(timer); reject(new Error(SCAN_CANCELLED)); };
+  const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+  signal?.addEventListener('abort', onAbort, { once: true });
+});
+
 class GitHubService {
   private octokit: Octokit;
   private limiter = SEARCH_LIMITER;
   private coreLimiter = CORE_LIMITER;
+
+  /**
+   * Files whose content could not be fetched because GitHub was unreachable
+   * (after retries). Each scan builds its own GitHubService, so this is a
+   * per-scan count.
+   */
+  public failedFileFetches = 0;
+
+  /**
+   * The scan's cancel signal. Rate-limit waits can last minutes, so they end
+   * early (with SCAN_CANCELLED) when the scan is stopped.
+   */
+  private abortSignal?: AbortSignal;
+
+  setAbortSignal(signal: AbortSignal): void {
+    this.abortSignal = signal;
+  }
 
   constructor(token: string) {
     this.octokit = new Octokit({
@@ -118,6 +249,46 @@ class GitHubService {
       request: {
         headers: {
           accept: 'application/vnd.github+json'
+        }
+      }
+    });
+
+    // Applies to every REST and GraphQL call made through this client:
+    // searches, blob downloads and commit lookups all get the same handling.
+    this.octokit.hook.wrap('request', async (request, options) => {
+      const isSearch = String(options.url).startsWith('/search/');
+      let transientRetries = 0;
+      let rateLimitRetries = 0;
+      for (;;) {
+        if (this.abortSignal?.aborted) throw new Error(SCAN_CANCELLED);
+        try {
+          const response = await request({
+            ...options,
+            request: { ...options.request, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+          });
+          if (isSearch && !Array.isArray((response.data as any)?.items)) {
+            throw new MalformedSearchResponseError(String(options.url));
+          }
+          return response;
+        } catch (error: any) {
+          const rateLimitWait = getRateLimitWaitMs(error);
+          if (rateLimitWait !== null && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
+            rateLimitRetries++;
+            logger.warn(
+              `GitHub rate limit on ${options.method} ${options.url} (${error.status}: ${error.message}); ` +
+              `waiting ${Math.round(rateLimitWait / 1000)}s, retry ${rateLimitRetries}/${MAX_RATE_LIMIT_RETRIES}`
+            );
+            await sleep(rateLimitWait, this.abortSignal);
+            continue;
+          }
+          if (transientRetries >= MAX_TRANSIENT_RETRIES || !isTransientGitHubError(error)) throw error;
+          const delay = RETRY_BASE_DELAY_MS * 2 ** transientRetries + Math.floor(Math.random() * 500);
+          transientRetries++;
+          logger.warn(
+            `GitHub request ${options.method} ${options.url} failed (${error.status ?? error.name}: ${error.message}); ` +
+            `retry ${transientRetries}/${MAX_TRANSIENT_RETRIES} in ${Math.round(delay / 1000)}s`
+          );
+          await sleep(delay, this.abortSignal);
         }
       }
     });
@@ -133,7 +304,6 @@ class GitHubService {
       page?: number;
       sort?: 'indexed';
       order?: 'desc' | 'asc';
-      retries?: number;
     } = {}
   ): Promise<SearchResult[]> {
     try {
@@ -169,8 +339,13 @@ class GitHubService {
               sha: item.sha,
               htmlUrl: item.html_url,
             };
-          } catch (error) {
-            logger.error(`Error fetching content for ${item.path}:`, error);
+          } catch (error: any) {
+            if (error?.message === SCAN_CANCELLED) throw error;
+            // Transient failures and rate limits are already logged and
+            // counted in getBlobContent.
+            if (!isTransientGitHubError(error) && !isRateLimitError(error)) {
+              logger.error(`Error fetching content for ${item.path}:`, error);
+            }
             return null;
           }
         })
@@ -178,13 +353,9 @@ class GitHubService {
 
       return results.filter((r): r is SearchResult => r !== null);
     } catch (error: any) {
-      const remainingRetries = options.retries ?? 3;
-      if ((error.status === 403 || error.status === 429) && remainingRetries > 0) {
-        await this.handleRateLimitError(error);
-        // Exponential backoff logic is inside handleRateLimitError or inherited by the natural delay
-        // We decrement retries to eventually fail if GitHub perma-blocks us
-        return this.searchCode(query, { ...options, retries: remainingRetries - 1 });
-      }
+      // Rate limits, timeouts and outages were already retried in the request
+      // hook; what reaches here is final.
+      if (error.message === SCAN_CANCELLED) throw error;
       if (error.status === 422) {
         logger.warn(`Code search query parse error (422): ${error.message}`);
       } else {
@@ -199,7 +370,7 @@ class GitHubService {
    */
   async searchCommits(
     query: string,
-    options: { perPage?: number; page?: number; retries?: number } = {}
+    options: { perPage?: number; page?: number } = {}
   ): Promise<CommitResult[]> {
     try {
       const { perPage = 30, page = 1 } = options;
@@ -229,12 +400,8 @@ class GitHubService {
         files: [] // Files would need separate API call
       }));
     } catch (error: any) {
-      const remainingRetries = options.retries ?? 3;
-      if ((error.status === 403 || error.status === 429) && remainingRetries > 0) {
-        await this.handleRateLimitError(error);
-        return this.searchCommits(query, { ...options, retries: remainingRetries - 1 });
-      }
-      logger.error('Commit search error:', error);
+      // Already retried in the request hook; what reaches here is final.
+      if (error.message !== SCAN_CANCELLED) logger.error('Commit search error:', error);
       throw error;
     }
   }
@@ -244,7 +411,7 @@ class GitHubService {
    */
   async searchIssues(
     query: string,
-    options: { perPage?: number; page?: number; retries?: number } = {}
+    options: { perPage?: number; page?: number } = {}
   ): Promise<IssueResult[]> {
     try {
       const { perPage = 30, page = 1 } = options;
@@ -269,12 +436,8 @@ class GitHubService {
         state: item.state
       }));
     } catch (error: any) {
-      const remainingRetries = options.retries ?? 3;
-      if ((error.status === 403 || error.status === 429) && remainingRetries > 0) {
-        await this.handleRateLimitError(error);
-        return this.searchIssues(query, { ...options, retries: remainingRetries - 1 });
-      }
-      logger.error('Issue search error:', error);
+      // Already retried in the request hook; what reaches here is final.
+      if (error.message !== SCAN_CANCELLED) logger.error('Issue search error:', error);
       throw error;
     }
   }
@@ -318,7 +481,17 @@ class GitHubService {
       GLOBAL_BLOB_CACHE.set(blobSha, content);
 
       return content;
-    } catch (error) {
+    } catch (error: any) {
+      if (error?.message === SCAN_CANCELLED) throw error;
+      if (isTransientGitHubError(error) || isRateLimitError(error)) {
+        // Do not pretend the file was empty: let searchCode drop it so it is
+        // not marked as processed, and count it so the scan is flagged
+        // incomplete.
+        this.failedFileFetches++;
+        const why = isRateLimitError(error) ? 'still rate limited after waiting' : 'GitHub unreachable';
+        logger.warn(`Could not fetch blob ${blobSha} from ${owner}/${repo} (${why}); file skipped`);
+        throw error;
+      }
       logger.error(`Error fetching blob ${blobSha} from ${owner}/${repo}:`, error);
       return '';
     }
@@ -687,27 +860,6 @@ class GitHubService {
     }
 
     return resultsMap;
-  }
-
-  /**
-   * Handle rate limit errors
-   */
-  private async handleRateLimitError(error: any): Promise<void> {
-    const resetTime = error.response?.headers['x-ratelimit-reset'];
-
-    if (resetTime) {
-      const resetDate = new Date(parseInt(resetTime) * 1000);
-      const waitTime = resetDate.getTime() - Date.now();
-
-      if (waitTime > 0) {
-        logger.warn(`Rate limit hit. Waiting ${waitTime / 1000}s until ${resetDate}`);
-        await new Promise(resolve => setTimeout(resolve, waitTime + 1000));
-      }
-    } else {
-      // Default wait time if no reset time provided
-      logger.warn('Rate limit hit. Waiting 60s...');
-      await new Promise(resolve => setTimeout(resolve, 60000));
-    }
   }
 }
 

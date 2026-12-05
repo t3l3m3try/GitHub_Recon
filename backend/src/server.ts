@@ -8,6 +8,7 @@ import path from 'path';
 import routes from './routes';
 import { logger } from './utils/logger';
 import { initializeDatabase } from './config/database';
+import ScannerService from './services/scanner.service';
 import { getJwtSecret, purgeExpiredSessions } from './services/auth.service';
 
 // Load environment variables — try root .env first
@@ -92,6 +93,10 @@ app.listen(PORT, async () => {
 
   // Initialize database
   await initializeDatabase();
+
+  // Retries of incomplete queries cut short by the restart: tidy their state.
+  await ScannerService.reconcileInterruptedRetries()
+    .catch(err => logger.warn('Could not reconcile interrupted retries:', err));
 
   // Clear out refresh tokens that have aged past their expiry
   const purged = await purgeExpiredSessions();

@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import prisma from '../config/database';
-import ScannerService from '../services/scanner.service';
+import ScannerService, { parseIncompleteQueries } from '../services/scanner.service';
 import { getEnabledQueryIds } from '../services/queryPreferences.service';
 import { scopeFor } from '../middleware/auth.middleware';
 import { logger } from '../utils/logger';
@@ -53,6 +53,12 @@ export async function createScan(req: Request, res: Response) {
       return res.status(409).json({
         error: 'A scan is already running for this domain. Cancel it first or wait for completion.',
         runningScanId: runningScan.id
+      });
+    }
+
+    if (ScannerService.isDomainRetrying(domainId)) {
+      return res.status(409).json({
+        error: 'Incomplete queries are being retried for this domain. Stop the retry first or wait for it to finish.'
       });
     }
 
@@ -155,7 +161,9 @@ export async function getScans(req: Request, res: Response) {
       }
       return {
         ...scan,
+        incompleteDetails: parseIncompleteQueries(scan.incompleteDetails),
         isActivelyRunning: isActive,
+        isRetrying: ScannerService.isRetrying(scan.id),
         progress,
         // Clear errorMessage when it's just progress data (not a real error)
         errorMessage: scan.errorMessage?.startsWith('PROGRESS:') ? null : scan.errorMessage,
@@ -223,7 +231,9 @@ export async function getScan(req: Request, res: Response) {
     }
     const result = {
       ...scan,
+      incompleteDetails: parseIncompleteQueries(scan.incompleteDetails),
       isActivelyRunning: ScannerService.isRunning(scan.id),
+      isRetrying: ScannerService.isRetrying(scan.id),
       progress,
       errorMessage: scan.errorMessage?.startsWith('PROGRESS:') ? null : scan.errorMessage,
     };
@@ -313,6 +323,73 @@ export async function getScanFindings(req: Request, res: Response) {
 }
 
 /**
+ * Re-run only the queries a completed scan left incomplete, adding the results
+ * to that scan instead of running the whole scan again.
+ * POST /api/scans/:id/retry-incomplete
+ */
+export async function retryIncompleteQueries(req: Request, res: Response) {
+  try {
+    const { id } = req.params;
+    const userId = req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const scope = scopeFor(req);
+    const scan = await prisma.scan.findFirst({
+      where: { id, ...scope.scan },
+      include: { domain: { include: { organization: true } } }
+    });
+
+    if (!scan) {
+      return res.status(404).json({ error: 'Scan not found' });
+    }
+
+    if (scan.domain.organization && !scan.domain.organization.canRunScans) {
+      return res.status(403).json({
+        error: `Scanning is disabled for organization "${scan.domain.organization.name}"`
+      });
+    }
+
+    if (scan.status !== 'COMPLETED') {
+      return res.status(400).json({ error: 'Only a completed scan can retry its incomplete queries' });
+    }
+
+    const pending = parseIncompleteQueries(scan.incompleteDetails);
+    if (pending.length === 0) {
+      return res.status(400).json({
+        error: scan.incompleteQueries > 0
+          ? 'This scan predates per-query tracking, so its incomplete queries are not known. Run the scan again to cover them.'
+          : 'This scan has no incomplete queries'
+      });
+    }
+
+    // The retry writes into this scan and shares its dedup set, so nothing
+    // else may be scanning the domain at the same time.
+    const runningScan = await prisma.scan.findFirst({
+      where: { domainId: scan.domainId, status: { in: ['QUEUED', 'RUNNING'] } }
+    });
+    if (runningScan || !ScannerService.claimRetry(scan.id, scan.domainId)) {
+      return res.status(409).json({ error: 'A scan or retry is already running for this domain.' });
+    }
+
+    const scanner = new ScannerService(process.env.GITHUB_TOKEN || '');
+    setImmediate(() => {
+      scanner.retryIncompleteQueries(scan.id).catch(error =>
+        logger.error(`Retry of incomplete queries for scan ${scan.id} failed:`, error)
+      );
+    });
+
+    logger.info(`Retry of ${pending.length} incomplete quer(ies) started for scan ${scan.id} by ${userId}`);
+    res.status(202).json({ scanId: scan.id, queries: pending.length });
+  } catch (error: any) {
+    logger.error('Error retrying incomplete queries:', error);
+    res.status(500).json({ error: 'Failed to retry incomplete queries' });
+  }
+}
+
+/**
  * Cancel a scan
  * DELETE /api/scans/:id
  */
@@ -332,7 +409,8 @@ export async function cancelScan(req: Request, res: Response) {
       return res.status(404).json({ error: 'Scan not found' });
     }
 
-    if (scan.status !== 'QUEUED' && scan.status !== 'RUNNING') {
+    const retrying = ScannerService.isRetrying(id);
+    if (scan.status !== 'QUEUED' && scan.status !== 'RUNNING' && !retrying) {
       return res.status(400).json({ error: 'Cannot cancel a scan that is not queued or running' });
     }
 

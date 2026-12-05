@@ -1,5 +1,10 @@
 import prisma from '../config/database';
-import GitHubService from './github.service';
+import GitHubService, {
+  isTransientGitHubError,
+  classifyGitHubFailure,
+  GitHubFailureReason,
+  SCAN_CANCELLED,
+} from './github.service';
 import {
   SECRET_PATTERNS,
   getDomainPatterns,
@@ -17,6 +22,8 @@ import {
 import { logger } from '../utils/logger';
 import { isValidCommitterEmail, cleanCommitterEmail } from '../utils/committerValidator';
 import crypto from 'crypto';
+import { recountScanTotals } from './scanTotals.service';
+import { QueryTarget } from '../utils/queryCatalog';
 
 /**
  * Scanner Service
@@ -36,6 +43,64 @@ interface ExtractedSecret {
 
 // Global registry of active scans for cancellation
 const activeScans = new Map<string, AbortController>();
+
+// Completed scans whose incomplete queries are being retried: scanId → domainId.
+// A retry keeps the scan COMPLETED (its findings stay valid, and a server
+// restart must not turn it into a FAILED scan), so this in-memory map is what
+// says the domain is busy.
+const retryingScans = new Map<string, string>();
+
+/** currentPhase of a COMPLETED scan while its incomplete queries are retried. */
+export const RETRYING_PHASE = 'RETRYING';
+
+/**
+ * A query that lost results because GitHub failed it after every retry.
+ * Stored on the scan (Scan.incompleteDetails, as JSON) so the user can see
+ * why, and so exactly these queries can be retried later.
+ */
+export interface IncompleteQuery {
+  id: string;
+  label: string;
+  target: QueryTarget;
+  reason: GitHubFailureReason;
+}
+
+const QUERY_TARGETS: QueryTarget[] = ['code', 'commits', 'issues'];
+const TARGET_PREFIX: Record<QueryTarget, string> = { code: 'Code', commits: 'Commits', issues: 'Issues' };
+
+/** Reads Scan.incompleteDetails, dropping anything malformed. */
+export function parseIncompleteQueries(raw: string | null | undefined): IncompleteQuery[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((q: any) =>
+      q && typeof q.id === 'string' && typeof q.label === 'string' && QUERY_TARGETS.includes(q.target)
+    ).map((q: any) => ({ id: q.id, label: q.label, target: q.target, reason: q.reason ?? 'error' }));
+  } catch {
+    return [];
+  }
+}
+
+/** Everything the per-target scan loops share across queries. */
+interface ScanContext {
+  scanId: string;
+  domain: string;
+  signal: AbortSignal;
+  seenHashes: Set<string>;
+  domainValidationRegex: RegExp;
+  processedBlobShas: Set<string>;
+}
+
+/**
+ * Thrown to end a scan when GitHub has been unreachable for several queries in
+ * a row (each already retried with backoff). Carrying on would only burn time
+ * producing a scan that looks clean but searched nothing.
+ */
+const GITHUB_UNREACHABLE = 'GITHUB_UNREACHABLE';
+const MAX_CONSECUTIVE_TRANSIENT_FAILURES = 3;
+
+type QueryOutcome = 'ok' | 'partial' | 'failed';
 
 /**
  * Persist findings in atomic batch transactions to minimize SQLite write-lock contention.
@@ -57,8 +122,173 @@ async function saveFindingsBatch(items: any[]): Promise<any[]> {
 class ScannerService {
   private githubService: GitHubService;
 
+  // Per-scan coverage bookkeeping (a ScannerService is built per scan).
+  private coverage = {
+    attempted: 0,
+    failed: 0,             // query returned nothing because every request for it failed
+    // failed + partial (lost some result pages), by query id. A query that
+    // succeeds on retry is removed.
+    incomplete: new Map<string, IncompleteQuery>(),
+    consecutiveTransient: 0,
+    lastError: undefined as any,
+  };
+
   constructor(githubToken: string) {
     this.githubService = new GitHubService(githubToken);
+  }
+
+  /**
+   * Record how a query went. Throws GITHUB_UNREACHABLE once several queries
+   * in a row have failed because GitHub could not be reached.
+   */
+  private recordQueryOutcome(
+    target: QueryTarget,
+    query: ResolvedQuery,
+    error: any | undefined,
+    outcome: QueryOutcome
+  ): void {
+    this.coverage.attempted++;
+    if (outcome === 'ok') {
+      this.coverage.incomplete.delete(query.id);
+      this.coverage.consecutiveTransient = 0;
+      return;
+    }
+
+    const reason = classifyGitHubFailure(error);
+    this.coverage.incomplete.set(query.id, { id: query.id, label: query.label, target, reason });
+    if (outcome === 'failed') this.coverage.failed++;
+    this.coverage.lastError = error;
+    logger.warn(
+      `Query "${TARGET_PREFIX[target]}: ${query.label}" ${outcome === 'failed' ? 'skipped' : 'incomplete (lost result pages)'} ` +
+      `[${reason}]: ${error?.message ?? error}`
+    );
+
+    if (isTransientGitHubError(error)) {
+      this.coverage.consecutiveTransient++;
+      if (this.coverage.consecutiveTransient >= MAX_CONSECUTIVE_TRANSIENT_FAILURES) {
+        throw new Error(GITHUB_UNREACHABLE);
+      }
+    } else {
+      this.coverage.consecutiveTransient = 0;
+    }
+  }
+
+  /** Errors that must escape the per-query and per-phase catch blocks. */
+  private isFatalScanError(error: any, signal: AbortSignal): boolean {
+    return error?.message === 'SCAN_CANCELLED' || error?.message === GITHUB_UNREACHABLE || signal.aborted;
+  }
+
+  private coverageCounts() {
+    const incomplete = Array.from(this.coverage.incomplete.values());
+    return {
+      incompleteQueries: incomplete.length,
+      incompleteDetails: incomplete.length > 0 ? JSON.stringify(incomplete) : null,
+      skippedFiles: this.githubService.failedFileFetches,
+    };
+  }
+
+  /**
+   * Content hashes of every secret already stored for this domain, so a new
+   * scan (or a retry) never saves the same secret twice.
+   */
+  private async loadSeenHashes(domain: string): Promise<Set<string>> {
+    const existingSecrets = await prisma.secret.findMany({
+      where: {
+        finding: {
+          scan: {
+            domain: { name: domain },
+            status: 'COMPLETED'
+          }
+        }
+      },
+      select: {
+        content: true,
+        finding: {
+          select: {
+            repository: true,
+            filePath: true
+          }
+        }
+      }
+    });
+
+    const seen = new Set<string>();
+    for (const s of existingSecrets) {
+      seen.add(this.hashContent(s.content + s.finding.repository + s.finding.filePath));
+    }
+    logger.info(`Loaded ${seen.size} existing content hashes for deduplication`);
+    return seen;
+  }
+
+  /** Rejects domain names that only appear inside a longer word. */
+  private buildDomainValidationRegex(domain: string): RegExp {
+    // Allowed prefixes: start-of-string, digits, dots, slashes, @, etc.
+    // Blocked prefix: any ASCII letter [a-zA-Z].
+    const escapedDomainForRegex = domain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?<![a-zA-Z])${escapedDomainForRegex}`, 'i');
+  }
+
+  /** Runs queries of one target through that target's scan loop. */
+  private runQueries(
+    target: QueryTarget,
+    queries: ResolvedQuery[],
+    ctx: ScanContext,
+    onProgress: (step: number, total: number, message: string) => Promise<void>
+  ): Promise<any[]> {
+    const { scanId, domain, signal, seenHashes, domainValidationRegex, processedBlobShas } = ctx;
+    switch (target) {
+      case 'code':
+        return this.scanCode(scanId, domain, queries, signal, seenHashes, domainValidationRegex, processedBlobShas, onProgress);
+      case 'commits':
+        return this.scanCommits(scanId, domain, queries, signal, seenHashes, domainValidationRegex, onProgress);
+      case 'issues':
+        return this.scanIssues(scanId, domain, queries, signal, seenHashes, domainValidationRegex, onProgress);
+    }
+  }
+
+  /**
+   * Runs the given incomplete queries once more, updating the coverage
+   * bookkeeping as each finishes. Stops early, keeping the rest listed, if
+   * GitHub stays unreachable; a cancelled scan still throws.
+   */
+  private async retryQueries(
+    pending: IncompleteQuery[],
+    ctx: ScanContext,
+    hooks: {
+      onStart?: (index: number, total: number, query: IncompleteQuery) => Promise<unknown>;
+      onDone?: () => Promise<unknown>;
+    } = {}
+  ): Promise<any[]> {
+    const findings: any[] = [];
+    this.coverage.consecutiveTransient = 0;
+
+    for (let i = 0; i < pending.length; i++) {
+      const item = pending[i];
+      if (ctx.signal.aborted) throw new Error(SCAN_CANCELLED);
+
+      // Resolved by id, ignoring the user's current toggles: the query was
+      // part of this scan, so retrying it completes that scan.
+      const [query] = resolveQueriesForTarget(item.target, new Set([item.id]), ctx.domain);
+      if (!query) {
+        logger.warn(`Incomplete query ${item.id} is no longer in the catalog; it cannot be retried and is dropped`);
+        this.coverage.incomplete.delete(item.id);
+        await hooks.onDone?.();
+        continue;
+      }
+
+      await hooks.onStart?.(i + 1, pending.length, item);
+      logger.info(`Retrying incomplete query ${i + 1}/${pending.length}: ${TARGET_PREFIX[item.target]}: ${item.label}`);
+      try {
+        findings.push(...await this.runQueries(item.target, [query], ctx, async () => {}));
+      } catch (error: any) {
+        if (error?.message !== GITHUB_UNREACHABLE) throw error;
+        logger.warn(`GitHub still unreachable; stopped retrying with ${pending.length - i} quer(ies) left incomplete`);
+        await hooks.onDone?.();
+        break;
+      }
+      await hooks.onDone?.();
+    }
+    return findings;
   }
 
   /**
@@ -66,6 +296,47 @@ class ScannerService {
    */
   static isRunning(scanId: string): boolean {
     return activeScans.has(scanId);
+  }
+
+  /** True while this completed scan's incomplete queries are being retried. */
+  static isRetrying(scanId: string): boolean {
+    return retryingScans.has(scanId);
+  }
+
+  /**
+   * Marks the domain busy for a retry of this scan. Synchronous, so two
+   * requests racing for the same domain cannot both win; false if taken.
+   */
+  static claimRetry(scanId: string, domainId: string): boolean {
+    if (retryingScans.has(scanId) || ScannerService.isDomainRetrying(domainId)) return false;
+    retryingScans.set(scanId, domainId);
+    return true;
+  }
+
+  /** True while any scan of this domain is having its incomplete queries retried. */
+  static isDomainRetrying(domainId: string): boolean {
+    for (const id of retryingScans.values()) if (id === domainId) return true;
+    return false;
+  }
+
+  /**
+   * After a restart, finish off retries the old process was running: their
+   * findings and the still-incomplete list were saved as they went, so only
+   * the phase marker and the cached totals need fixing.
+   */
+  static async reconcileInterruptedRetries(): Promise<void> {
+    const stale = await prisma.scan.findMany({
+      where: { status: 'COMPLETED', currentPhase: RETRYING_PHASE },
+      select: { id: true },
+    });
+    if (stale.length === 0) return;
+    const ids = stale.map(s => s.id);
+    await prisma.scan.updateMany({
+      where: { id: { in: ids } },
+      data: { currentPhase: 'COMPLETED', progressPercent: 100, errorMessage: null },
+    });
+    await recountScanTotals(ids);
+    logger.warn(`Reconciled ${ids.length} interrupted retr(ies) of incomplete queries`);
   }
 
   /**
@@ -97,13 +368,17 @@ class ScannerService {
     const abortController = new AbortController();
     activeScans.set(scanId, abortController);
     const signal = abortController.signal;
+    this.githubService.setAbortSignal(signal);
 
     // Track global step counter for percentage
     let completedSteps = 0;
     let lastProgressUpdate = 0;
 
-    const updateProgress = async (phase: string, stepInPhase: number, totalInPhase: number, message: string, findingsCount: number) => {
-      const percent = totalSteps > 0 ? Math.round((completedSteps / totalSteps) * 100) : 100;
+    const updateProgress = async (
+      phase: string, stepInPhase: number, totalInPhase: number, message: string, findingsCount: number,
+      percentOverride?: number
+    ) => {
+      const percent = percentOverride ?? (totalSteps > 0 ? Math.round((completedSteps / totalSteps) * 100) : 100);
 
       const now = Date.now();
       // Debounce database updates to prevent SQLite locking (update every 1s or if complete)
@@ -150,42 +425,17 @@ class ScannerService {
 
       // Build a regex that validates the domain is NOT preceded by a letter.
       // This filters out substring false positives (e.g. "mailexample.com" when scanning "example.com").
-      // Allowed prefixes: start-of-string, digits, dots, slashes, @, etc.
-      // Blocked prefix: any ASCII letter [a-zA-Z].
-      const escapedDomainForRegex = domain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const domainValidationRegex = new RegExp(`(?<![a-zA-Z])${escapedDomainForRegex}`, 'i');
+      const domainValidationRegex = this.buildDomainValidationRegex(domain);
 
       const allRawFindings: any[] = [];
-      const seenContentHashes = new Set<string>();
       const processedBlobShas = new Set<string>();
 
       // Cross-scan deduplication: pre-load content hashes of ALL existing secrets
       // for this domain so that re-scanning the same domain never creates duplicates.
-      const existingSecrets = await prisma.secret.findMany({
-        where: {
-          finding: {
-            scan: {
-              domain: { name: domain },
-              status: 'COMPLETED'
-            }
-          }
-        },
-        select: {
-          content: true,
-          finding: {
-            select: {
-              repository: true,
-              filePath: true
-            }
-          }
-        }
-      });
-
-      for (const s of existingSecrets) {
-        seenContentHashes.add(this.hashContent(s.content + s.finding.repository + s.finding.filePath));
-      }
-
-      logger.info(`Loaded ${seenContentHashes.size} existing content hashes for deduplication`);
+      const seenContentHashes = await this.loadSeenHashes(domain);
+      const ctx: ScanContext = {
+        scanId, domain, signal, seenHashes: seenContentHashes, domainValidationRegex, processedBlobShas,
+      };
 
       const checkAbort = () => {
         if (signal.aborted) {
@@ -229,6 +479,21 @@ class ScannerService {
         completedSteps = totalSteps;
       }
 
+      // 4. One more try for queries GitHub failed (rate limit outlasting every
+      // wait, timeouts, outage). Files already examined are skipped, so a
+      // query that lost only its last pages costs only those pages.
+      if (this.coverage.incomplete.size > 0) {
+        checkAbort();
+        const pending = Array.from(this.coverage.incomplete.values());
+        logger.info(`Retrying ${pending.length} incomplete quer(ies) before finishing scan ${scanId}`);
+        const retryFindings = await this.retryQueries(pending, ctx, {
+          onStart: (i, n, q) => updateProgress(
+            'retry', i, n, `Retrying incomplete query ${i}/${n}: ${q.label}`, allRawFindings.length, 99
+          ),
+        });
+        allRawFindings.push(...retryFindings);
+      }
+
       checkAbort();
 
       logger.info(`Scan ${scanId} found ${allRawFindings.length} unique findings`);
@@ -245,6 +510,21 @@ class ScannerService {
         }
       }
 
+      // Every query failed: this is not an empty result, it is a scan that
+      // never reached GitHub (or was rejected by it).
+      if (this.coverage.attempted > 0 && this.coverage.failed === this.coverage.attempted) {
+        const lastError = this.coverage.lastError;
+        throw isTransientGitHubError(lastError) ? new Error(GITHUB_UNREACHABLE) : lastError;
+      }
+
+      const coverage = this.coverageCounts();
+      if (coverage.incompleteQueries > 0 || coverage.skippedFiles > 0) {
+        logger.warn(
+          `Scan ${scanId} completed with gaps: ${coverage.incompleteQueries} incomplete quer(ies), ` +
+          `${coverage.skippedFiles} file(s) not fetched`
+        );
+      }
+
       // Update scan with results
       await prisma.scan.update({
         where: { id: scanId },
@@ -252,6 +532,7 @@ class ScannerService {
           status: 'COMPLETED',
           completedAt: new Date(),
           totalFindings: allRawFindings.length,
+          ...coverage,
           progressPercent: 100,
           currentPhase: 'COMPLETED',
           progressDetails: JSON.stringify({
@@ -266,6 +547,10 @@ class ScannerService {
           ...counts
         }
       });
+
+      // A finding can be triaged as a false positive while the scan is still
+      // running; recount from the stored rows so those stay excluded.
+      await recountScanTotals([scanId]);
 
       // Update domain last scan time
       const scan = await prisma.scan.findUnique({ where: { id: scanId }, include: { domain: true } });
@@ -291,9 +576,12 @@ class ScannerService {
 
       const errorMessage = error.message || 'Unknown error occurred';
       const isGitHubError = error.status === 403 || error.status === 401 || error.status === 422;
-      const detailedMessage = isGitHubError
-        ? `GitHub API Error (${error.status}): ${errorMessage}. Please check your GitHub token and rate limits.`
-        : `Scan Error: ${errorMessage}`;
+      const detailedMessage = error.message === GITHUB_UNREACHABLE
+        ? 'Lost connection to GitHub: queries kept failing after retries (network down, computer asleep, or GitHub outage). ' +
+          'Findings saved before the connection dropped are kept. Run the scan again once the connection is back.'
+        : isGitHubError
+          ? `GitHub API Error (${error.status}): ${errorMessage}. Please check your GitHub token and rate limits.`
+          : `Scan Error: ${errorMessage}`;
 
       logger.error(`Scan ${scanId} failed:`, error);
       await prisma.scan.update({
@@ -302,7 +590,8 @@ class ScannerService {
           status: 'FAILED',
           completedAt: new Date(),
           currentPhase: 'FAILED',
-          errorMessage: detailedMessage
+          errorMessage: detailedMessage,
+          ...this.coverageCounts()
         }
       });
 
@@ -335,7 +624,8 @@ class ScannerService {
       let skippedQueries = 0;
       // Identify email-specific queries for multi-page logging
       const emailQueryPrefix = `"@${domain}"`;
-      for (const { label, query } of queries) {
+      for (const resolved of queries) {
+        const { label, query } = resolved;
         if (signal.aborted) break;
         queryIndex++;
         await onProgress(queryIndex, queries.length, `Code: ${label}`);
@@ -352,8 +642,10 @@ class ScannerService {
         const queriesToRun = [query, `${query} fork:only`];
         const seenShas = new Set<string>();
         const allPageResults: any[] = [];
+        let queryError: any;
+        let outcome: QueryOutcome = 'ok';
 
-        for (const searchQuery of queriesToRun) {
+        variants: for (const searchQuery of queriesToRun) {
           if (signal.aborted) break;
           for (let page = 1; page <= pagesToFetch; page++) {
             if (signal.aborted) break;
@@ -377,12 +669,16 @@ class ScannerService {
                 logger.warn(`Query ${queryIndex}/${queries.length} skipped (GitHub 422 query parse error): ${searchQuery.substring(0, 80)}`);
                 break; // Stop pagination on parse error
               }
-              if (page === 1) {
-                // On first page failure of fork:only variant, just skip it (source query already ran)
-                if (searchQuery.includes('fork:only')) break;
-                throw pageError;
+              queryError = pageError;
+              if (page === 1 && searchQuery === query) {
+                // The main variant returned nothing: the query is lost, and the
+                // fork:only variant would hit the same outage.
+                outcome = 'failed';
+                break variants;
               }
-              break; // Silently stop pagination on later page errors
+              // Later page, or the fork:only variant: keep what we have.
+              outcome = 'partial';
+              break;
             }
           }
         }
@@ -528,7 +824,7 @@ class ScannerService {
             pendingBatch.length = 0;
           }
         } catch (error: any) {
-          if (error.message === 'SCAN_CANCELLED' || signal.aborted) throw error;
+          if (this.isFatalScanError(error, signal)) throw error;
           // Skip GitHub API parsing errors (422) gracefully
           if (error.status === 422) {
             skippedQueries++;
@@ -536,10 +832,14 @@ class ScannerService {
             continue;
           }
           logger.error(`Error processing query "${label}":`, error);
+          queryError = error;
+          if (outcome === 'ok') outcome = 'partial';
         }
+
+        if (!signal.aborted) this.recordQueryOutcome('code', resolved, queryError, outcome);
       }
     } catch (error: any) {
-      if (error.message === 'SCAN_CANCELLED' || signal.aborted) throw error;
+      if (this.isFatalScanError(error, signal)) throw error;
       logger.error('Error in scanCode:', error);
     }
 
@@ -564,11 +864,14 @@ class ScannerService {
       const allPatterns = [...SECRET_PATTERNS, ...getDomainPatterns(domain)];
       let queryIndex = 0;
 
-      for (const { label, query } of commitQueries) {
+      for (const resolved of commitQueries) {
+        const { label, query } = resolved;
         if (signal.aborted) break;
         queryIndex++;
         await onProgress(queryIndex, commitQueries.length, `Commits: ${label}`);
 
+        let queryError: any;
+        let outcome: QueryOutcome = 'ok';
         try {
           const pagesToFetch = 10;
           const perPage = 100;
@@ -585,7 +888,8 @@ class ScannerService {
                 logger.warn(`Commit Query ${queryIndex}/${commitQueries.length} skipped (GitHub API 422 parsing error)`);
                 break;
               }
-              if (page === 1) throw pageError;
+              queryError = pageError;
+              outcome = page === 1 ? 'failed' : 'partial';
               break;
             }
           }
@@ -619,9 +923,10 @@ class ScannerService {
 
             const validSecrets = [];
             for (const secret of secrets) {
-              // Use 'commit-message' + commitSha as the unique path component
-              // so cross-scan dedup works correctly per commit.
-              const contentHash = this.hashContent(secret.content + result.repository + `commit-message-${result.commitSha}`);
+              // The path component must equal the filePath stored below
+              // (result.commitSha): executeScan rebuilds prior-scan hashes from
+              // Finding.filePath, so any other value breaks cross-scan dedup.
+              const contentHash = this.hashContent(secret.content + result.repository + result.commitSha);
               if (seenHashes.has(contentHash)) continue;
               seenHashes.add(contentHash);
 
@@ -732,12 +1037,16 @@ class ScannerService {
             pendingBatch.length = 0;
           }
         } catch (error: any) {
-          if (error.message === 'SCAN_CANCELLED' || signal.aborted) throw error;
+          if (this.isFatalScanError(error, signal)) throw error;
           logger.error(`Error processing commit query "${label}":`, error);
+          queryError = error;
+          if (outcome === 'ok') outcome = 'partial';
         }
+
+        if (!signal.aborted) this.recordQueryOutcome('commits', resolved, queryError, outcome);
       }
     } catch (error: any) {
-      if (error.message === 'SCAN_CANCELLED' || signal.aborted) throw error;
+      if (this.isFatalScanError(error, signal)) throw error;
       logger.error('Error in scanCommits:', error);
     }
 
@@ -762,11 +1071,14 @@ class ScannerService {
       const allPatterns = [...SECRET_PATTERNS, ...getDomainPatterns(domain)];
       let queryIndex = 0;
 
-      for (const { label, query } of issueQueries) {
+      for (const resolved of issueQueries) {
+        const { label, query } = resolved;
         if (signal.aborted) break;
         queryIndex++;
         await onProgress(queryIndex, issueQueries.length, `Issues: ${label}`);
 
+        let queryError: any;
+        let outcome: QueryOutcome = 'ok';
         try {
           const pagesToFetch = 10;
           const perPage = 100;
@@ -783,7 +1095,8 @@ class ScannerService {
                 logger.warn(`Issue Query ${queryIndex}/${issueQueries.length} skipped (GitHub API 422 parsing error)`);
                 break;
               }
-              if (page === 1) throw pageError;
+              queryError = pageError;
+              outcome = page === 1 ? 'failed' : 'partial';
               break;
             }
           }
@@ -906,12 +1219,16 @@ class ScannerService {
             pendingBatch.length = 0;
           }
         } catch (error: any) {
-          if (error.message === 'SCAN_CANCELLED' || signal.aborted) throw error;
+          if (this.isFatalScanError(error, signal)) throw error;
           logger.error(`Error processing issue query "${label}":`, error);
+          queryError = error;
+          if (outcome === 'ok') outcome = 'partial';
         }
+
+        if (!signal.aborted) this.recordQueryOutcome('issues', resolved, queryError, outcome);
       }
     } catch (error: any) {
-      if (error.message === 'SCAN_CANCELLED' || signal.aborted) throw error;
+      if (this.isFatalScanError(error, signal)) throw error;
       logger.error('Error in scanIssues:', error);
     }
 
@@ -1020,6 +1337,106 @@ class ScannerService {
    */
   private hashContent(content: string): string {
     return crypto.createHash('sha256').update(content).digest('hex');
+  }
+
+  /**
+   * Re-run only the queries a completed scan left incomplete, adding what they
+   * find to that same scan. The scan stays COMPLETED throughout; findings and
+   * the shrinking incomplete list are saved as each query finishes, so a
+   * cancel, a GitHub outage or a server restart loses nothing already done.
+   * Callers must check first that the scan is COMPLETED and its domain idle,
+   * and claim the domain with claimRetry; this releases the claim when done.
+   */
+  async retryIncompleteQueries(scanId: string): Promise<void> {
+    let scan;
+    try {
+      scan = await prisma.scan.findUnique({ where: { id: scanId }, include: { domain: true } });
+    } catch (error) {
+      retryingScans.delete(scanId);
+      throw error;
+    }
+    const pending = parseIncompleteQueries(scan?.incompleteDetails);
+    if (!scan || scan.status !== 'COMPLETED' || pending.length === 0) {
+      retryingScans.delete(scanId);
+      if (!scan || scan.status !== 'COMPLETED') throw new Error('Only a completed scan can retry its incomplete queries');
+      return;
+    }
+
+    const domain = scan.domain.name;
+    const abortController = new AbortController();
+    activeScans.set(scanId, abortController);
+    retryingScans.set(scanId, scan.domainId);
+    const signal = abortController.signal;
+    this.githubService.setAbortSignal(signal);
+    this.coverage.incomplete = new Map(pending.map(q => [q.id, q]));
+
+    const persistCoverage = () => {
+      const { incompleteQueries, incompleteDetails } = this.coverageCounts();
+      return prisma.scan.update({ where: { id: scanId }, data: { incompleteQueries, incompleteDetails } });
+    };
+    const writeProgress = (step: number, total: number, message: string, percent: number) => {
+      const details = JSON.stringify({ percent, phase: 'retry', step, totalSteps: total, message, findings: 0 });
+      return prisma.scan.update({
+        where: { id: scanId },
+        data: { currentPhase: RETRYING_PHASE, progressPercent: percent, progressDetails: details },
+      }).catch(() => { /* progress is cosmetic */ });
+    };
+
+    let outcome = 'finished';
+    let added = 0;
+    try {
+      await writeProgress(0, pending.length, `Retrying ${pending.length} incomplete quer${pending.length === 1 ? 'y' : 'ies'}`, 0);
+      logger.info(`Retrying ${pending.length} incomplete quer(ies) of scan ${scanId} (${domain})`);
+
+      const ctx: ScanContext = {
+        scanId,
+        domain,
+        signal,
+        seenHashes: await this.loadSeenHashes(domain),
+        domainValidationRegex: this.buildDomainValidationRegex(domain),
+        processedBlobShas: new Set<string>(),
+      };
+      const findings = await this.retryQueries(pending, ctx, {
+        onStart: (i, n, q) => writeProgress(
+          i, n, `Retrying incomplete query ${i}/${n}: ${q.label}`, Math.round(((i - 1) / n) * 100)
+        ),
+        onDone: persistCoverage,
+      });
+      added = findings.length;
+    } catch (error: any) {
+      if (this.isFatalScanError(error, signal)) {
+        outcome = 'cancelled';
+        logger.info(`Retry of incomplete queries for scan ${scanId} was cancelled`);
+      } else {
+        outcome = 'failed';
+        logger.error(`Retry of incomplete queries for scan ${scanId} failed:`, error);
+      }
+    } finally {
+      try {
+        const remaining = this.coverage.incomplete.size;
+        const message = `Retried incomplete queries (${outcome}): ${pending.length - remaining} completed, ` +
+          `${remaining} still incomplete, ${added} new finding(s)`;
+        await prisma.scan.update({
+          where: { id: scanId },
+          data: {
+            ...this.coverageCounts(),
+            // Files a retry could not fetch add to the scan's original gaps.
+            skippedFiles: scan.skippedFiles + this.githubService.failedFileFetches,
+            currentPhase: 'COMPLETED',
+            progressPercent: 100,
+            progressDetails: JSON.stringify({
+              percent: 100, phase: 'COMPLETED', step: pending.length, totalSteps: pending.length, message, findings: added,
+            }),
+            errorMessage: null,
+          },
+        });
+        await recountScanTotals([scanId]);
+        logger.info(`Scan ${scanId}: ${message}`);
+      } finally {
+        activeScans.delete(scanId);
+        retryingScans.delete(scanId);
+      }
+    }
   }
 
   /**

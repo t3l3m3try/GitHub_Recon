@@ -118,11 +118,13 @@ router.get('/scans', auth, requirePermission(PERMISSIONS.DOMAIN_READ), scanContr
 router.post('/scans', auth, requirePermission(PERMISSIONS.SCAN_RUN), scanLimiter, validateBody(createScanSchema), scanController.createScan);
 router.get('/scans/:id', auth, requirePermission(PERMISSIONS.DOMAIN_READ), scanController.getScan);
 router.get('/scans/:id/findings', auth, requirePermission(PERMISSIONS.FINDING_READ), scanController.getScanFindings);
+router.post('/scans/:id/retry-incomplete', auth, requirePermission(PERMISSIONS.SCAN_RUN), scanLimiter, scanController.retryIncompleteQueries);
 router.delete('/scans/:id', auth, requirePermission(PERMISSIONS.SCAN_CANCEL), scanController.cancelScan);
 
 // ── Findings ───────────────────────────────────────────────────────────────
 router.get('/findings', auth, requirePermission(PERMISSIONS.FINDING_READ), findingsController.getFindings);
 router.get('/findings/stats', auth, requirePermission(PERMISSIONS.FINDING_READ), findingsController.getStatistics);
+router.get('/findings/committers', auth, requirePermission(PERMISSIONS.FINDING_READ), findingsController.getCommitters);
 router.get('/findings/export', auth, requirePermission(PERMISSIONS.FINDING_EXPORT), findingsController.exportFindings);
 router.get('/findings/:id', auth, requirePermission(PERMISSIONS.FINDING_READ), findingsController.getFinding);
 router.put('/findings/:id', auth, requirePermission(PERMISSIONS.FINDING_UPDATE), findingsController.updateFinding);

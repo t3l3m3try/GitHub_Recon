@@ -4,7 +4,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { findingsAPI, domainAPI, Finding } from '../lib/api';
 import { ExternalLink, Check, X, Search, Filter, Download, ChevronDown, ChevronUp, Building2 } from 'lucide-react';
 import { getMacroCategory, MACRO_CATEGORIES, ALL_KNOWN_TYPES } from '../utils/macroCategories';
-import { useOrgFilter } from '../contexts/OrgFilterContext';
+import { useOrgFilter, ORGANIZATIONS_QUERY_KEY } from '../contexts/OrgFilterContext';
 
 // Badge styles per criticality — using inline styles to bypass all Tailwind/Vite caching issues
 const CRITICALITY_BADGE_STYLES: Record<string, React.CSSProperties> = {
@@ -54,21 +54,106 @@ function getFileUrlWithLine(fileUrl?: string | null, lineNumber?: number | null)
   return `${baseUrl}#L${lineNumber}`;
 }
 
+/**
+ * True when the email belongs to the domain or one of its subdomains
+ * (someone@fao.org or someone@hq.fao.org for fao.org). Mirrors the backend's
+ * "Only committers from the scanned domain" filter.
+ */
+function isEmailInDomain(email: string | null | undefined, domain: string | null | undefined): boolean {
+  if (!email || !domain) return false;
+  const e = email.toLowerCase();
+  const d = domain.toLowerCase();
+  return e.endsWith(`@${d}`) || e.endsWith(`.${d}`);
+}
+
+/** Every filter that round-trips through the URL, in display order. */
+const FILTER_KEYS = [
+  'criticality', 'type', 'domain', 'search', 'repository', 'scanId', 'status',
+  'committer', 'committerInDomain', 'dateField', 'dateRange', 'dateFrom', 'dateTo',
+] as const;
+type FilterKey = typeof FILTER_KEYS[number];
+type Filters = Record<FilterKey, string>;
+
+/**
+ * Status shown when the URL names none. False positives were triaged away, so
+ * they stay hidden unless asked for with status=all (or status=false_positive).
+ */
+const DEFAULT_STATUS = 'open';
+
+/** Time filters apply to the file's last commit unless the URL asks for dateField=detected. */
+const DEFAULT_DATE_FIELD = 'modified';
+
+const readFilters = (params: URLSearchParams): Filters => {
+  const filters = Object.fromEntries(FILTER_KEYS.map(k => [k, params.get(k) || ''])) as Filters;
+  filters.status ||= DEFAULT_STATUS;
+  return filters;
+};
+
+/** Relative time windows; 'custom' uses the dateFrom / dateTo pickers instead. */
+const DATE_RANGES: { value: string; label: string; ms?: number }[] = [
+  { value: '', label: 'Any time' },
+  { value: '24h', label: 'Last 24 hours', ms: 24 * 3600_000 },
+  { value: '7d', label: 'Last 7 days', ms: 7 * 86400_000 },
+  { value: '30d', label: 'Last 30 days', ms: 30 * 86400_000 },
+  { value: '90d', label: 'Last 90 days', ms: 90 * 86400_000 },
+  { value: '1y', label: 'Last 12 months', ms: 365 * 86400_000 },
+  { value: 'custom', label: 'Custom range…' },
+];
+
+/** Local calendar day (YYYY-MM-DD) → ISO instant at its first or last millisecond. */
+const dayBoundary = (day: string, end: boolean) => {
+  const [y, m, d] = day.split('-').map(Number);
+  return end ? new Date(y, m - 1, d, 23, 59, 59, 999).toISOString() : new Date(y, m - 1, d).toISOString();
+};
+
+/** Translate the UI filters into GET /api/findings query parameters. */
+function buildFindingParams(filters: Filters, orgId: string): Record<string, string> {
+  const params: Record<string, string> = {};
+  for (const key of ['criticality', 'type', 'domain', 'search', 'repository', 'scanId', 'committer', 'committerInDomain'] as const) {
+    if (filters[key]) params[key] = filters[key];
+  }
+  if (orgId) params.orgId = orgId;
+
+  // Status filter → maps to verified / falsePositive boolean params
+  if (filters.status === 'verified') { params.verified = 'true'; params.falsePositive = 'false'; }
+  if (filters.status === 'false_positive') { params.falsePositive = 'true'; }
+  if (filters.status === 'unreviewed') { params.verified = 'false'; params.falsePositive = 'false'; }
+  if (filters.status === 'open') { params.falsePositive = 'false'; }
+
+  const range = DATE_RANGES.find(r => r.value === filters.dateRange);
+  if (range?.ms) {
+    params.dateFrom = new Date(Date.now() - range.ms).toISOString();
+  } else if (filters.dateRange === 'custom') {
+    if (filters.dateFrom) params.dateFrom = dayBoundary(filters.dateFrom, false);
+    if (filters.dateTo) params.dateTo = dayBoundary(filters.dateTo, true);
+  }
+  if (params.dateFrom || params.dateTo) params.dateField = filters.dateField || DEFAULT_DATE_FIELD;
+
+  return params;
+}
+
 export default function Findings() {
   const queryClient = useQueryClient();
   const { orgId, setOrgId, organizations } = useOrgFilter();
   const [searchParams, setSearchParams] = useSearchParams();
   const [page, setPage] = useState(1);
-  const [filters, setFilters] = useState({
-    criticality: searchParams.get('criticality') || '',
-    type: searchParams.get('type') || '',
-    domain: searchParams.get('domain') || '',
-    search: searchParams.get('search') || '',
-    repository: searchParams.get('repository') || '',
-    scanId: searchParams.get('scanId') || '',
-    status: searchParams.get('status') || '',   // '' | 'verified' | 'false_positive' | 'unreviewed'
-  });
+  // status: 'open' (default) | 'all' | 'verified' | 'false_positive' | 'unreviewed'
+  // dateField: '' (= modified, the default) | 'modified' | 'detected'; dateRange: see DATE_RANGES
+  const [filters, setFilters] = useState<Filters>(() => readFilters(searchParams));
   const [searchInput, setSearchInput] = useState(searchParams.get('search') || '');
+  const [committerInput, setCommitterInput] = useState(searchParams.get('committer') || '');
+
+  /** Set one or more filters and mirror them into the URL, keeping the rest. */
+  const applyFilters = (changes: Partial<Filters>) => {
+    setFilters(f => ({ ...f, ...changes }));
+    setPage(1);
+    const newParams = new URLSearchParams(searchParams);
+    for (const [key, val] of Object.entries(changes)) {
+      if (val) newParams.set(key, val);
+      else newParams.delete(key);
+    }
+    setSearchParams(newParams);
+  };
   const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
   const [expandedFindings, setExpandedFindings] = useState<Set<string>>(new Set());
 
@@ -86,16 +171,10 @@ export default function Findings() {
 
   // Sync ALL URL param changes (e.g. when navigating from Dashboard)
   useEffect(() => {
-    const crit = searchParams.get('criticality') || '';
-    const type = searchParams.get('type') || '';
-    const domain = searchParams.get('domain') || '';
-    const repo = searchParams.get('repository') || '';
-    const scanId = searchParams.get('scanId') || '';
-    const search = searchParams.get('search') || '';
-    const status = searchParams.get('status') || '';
-
-    setFilters({ criticality: crit, type, domain, repository: repo, scanId, search, status });
-    if (search) setSearchInput(search);
+    const next = readFilters(searchParams);
+    setFilters(next);
+    if (next.search) setSearchInput(next.search);
+    setCommitterInput(next.committer);
     setPage(1);
 
     // A deep link from the Dashboard's per-organization breakdown carries
@@ -118,24 +197,25 @@ export default function Findings() {
     },
   });
 
-  const { data, isLoading } = useQuery({
-    queryKey: ['findings', page, filters.criticality, filters.type, filters.domain, filters.search, filters.repository, filters.scanId, filters.status, orgId],
+  // Suggestions for the committer filter, narrowed to the selected org/domain
+  const { data: committersData } = useQuery({
+    queryKey: ['finding-committers', orgId, filters.domain],
     queryFn: async () => {
-      const params: any = { page, limit: 20 };
-      if (filters.criticality) params.criticality = filters.criticality;
-      if (filters.type) params.type = filters.type;
-      if (filters.domain) params.domain = filters.domain;
-      if (filters.search) params.search = filters.search;
-      if (filters.repository) params.repository = filters.repository;
-      if (filters.scanId) params.scanId = filters.scanId;
+      const params: { orgId?: string; domain?: string } = {};
       if (orgId) params.orgId = orgId;
-      // Status filter → maps to verified / falsePositive boolean params
-      if (filters.status === 'verified') { params.verified = 'true'; params.falsePositive = 'false'; }
-      if (filters.status === 'false_positive') { params.falsePositive = 'true'; }
-      if (filters.status === 'unreviewed') { params.verified = 'false'; params.falsePositive = 'false'; }
-      const response = await findingsAPI.getAll(params);
+      if (filters.domain) params.domain = filters.domain;
+      return (await findingsAPI.getCommitters(params)).data;
+    },
+  });
+
+  const { data, isLoading } = useQuery({
+    queryKey: ['findings', page, filters, orgId],
+    queryFn: async () => {
+      const response = await findingsAPI.getAll({ page, limit: 20, ...buildFindingParams(filters, orgId) });
       return response.data;
     },
+    // Keep the list on screen while a new filter loads instead of blanking the page
+    placeholderData: (prev) => prev,
   });
 
   const exportData = async (format: 'csv' | 'json') => {
@@ -143,17 +223,7 @@ export default function Findings() {
       setExporting(format);
 
       // Fetch all data matching current filters, ignoring pagination
-      const params: any = { limit: 10000 };
-      if (filters.criticality) params.criticality = filters.criticality;
-      if (filters.type) params.type = filters.type;
-      if (filters.domain) params.domain = filters.domain;
-      if (filters.search) params.search = filters.search;
-      if (filters.repository) params.repository = filters.repository;
-      if (filters.scanId) params.scanId = filters.scanId;
-      if (orgId) params.orgId = orgId;
-      if (filters.status === 'verified') { params.verified = 'true'; params.falsePositive = 'false'; }
-      if (filters.status === 'false_positive') { params.falsePositive = 'true'; }
-      if (filters.status === 'unreviewed') { params.verified = 'false'; params.falsePositive = 'false'; }
+      const params = { limit: 10000, ...buildFindingParams(filters, orgId) };
 
       const response = await findingsAPI.getAll(params);
       const findings = response.data.findings || [];
@@ -246,8 +316,12 @@ export default function Findings() {
     mutationFn: ({ id, data }: { id: string; data: Partial<Finding> }) =>
       findingsAPI.update(id, data),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['findings'] });
-      queryClient.invalidateQueries({ queryKey: ['stats'] });
+      // Triage changes every count that leaves out false positives: the
+      // Dashboard's stats and top list, and scan totals on Dashboard/Domains.
+      for (const key of ['findings', 'stats', 'critical-high-findings', 'scans', 'domains', 'domains-list', 'finding-committers']) {
+        queryClient.invalidateQueries({ queryKey: [key] });
+      }
+      queryClient.invalidateQueries({ queryKey: ORGANIZATIONS_QUERY_KEY });
     },
   });
 
@@ -442,16 +516,18 @@ export default function Findings() {
                 const val = e.target.value;
                 setFilters({ ...filters, status: val });
                 setPage(1);
+                // The default needs no URL param; anything else (including "all") is spelled out
                 const newParams = new URLSearchParams(searchParams);
-                if (val) newParams.set('status', val);
+                if (val !== DEFAULT_STATUS) newParams.set('status', val);
                 else newParams.delete('status');
                 setSearchParams(newParams);
               }}
             >
-              <option value="">All</option>
-              <option value="unreviewed">🔲 Unreviewed</option>
+              <option value="all">All (including false positives)</option>
+              <option value="open">🟢 Open (all except false positives)</option>
+              <option value="unreviewed">🔲 To triage (unreviewed)</option>
               <option value="verified">✅ Verified</option>
-              <option value="false_positive">❌ False Positive</option>
+              <option value="false_positive">❌ False positive</option>
             </select>
           </div>
           <div>
@@ -474,6 +550,104 @@ export default function Findings() {
               </button>
             </div>
           </div>
+        </div>
+
+        {/* Committer + time window */}
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-6 gap-4">
+          <div className="lg:col-span-2">
+            <label className="block text-xs text-gray-400 mb-2 uppercase tracking-wider font-semibold">Committer</label>
+            <div className="flex space-x-2">
+              <input
+                type="text"
+                list="finding-committers"
+                className="input flex-1"
+                placeholder="Email or part of it…"
+                value={committerInput}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setCommitterInput(val);
+                  // Picking a suggestion applies it straight away; typed text waits for Enter
+                  if (committersData?.some(c => c.email === val)) applyFilters({ committer: val });
+                }}
+                onKeyDown={(e) => e.key === 'Enter' && applyFilters({ committer: committerInput.trim() })}
+              />
+              {filters.committer && (
+                <button
+                  onClick={() => { setCommitterInput(''); applyFilters({ committer: '' }); }}
+                  className="btn btn-secondary px-3"
+                  title="Clear committer filter"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+            <datalist id="finding-committers">
+              {committersData?.map(c => (
+                <option key={c.email} value={c.email}>{`${c.count} finding${c.count === 1 ? '' : 's'}`}</option>
+              ))}
+            </datalist>
+            <label
+              className="flex items-center gap-2 mt-2 text-xs text-gray-300 cursor-pointer select-none"
+              title="Committer email on the scanned domain or a subdomain, e.g. someone@fao.org or someone@hq.fao.org for fao.org"
+            >
+              <input
+                type="checkbox"
+                className="accent-blue-500"
+                checked={filters.committerInDomain === 'true'}
+                onChange={(e) => applyFilters({ committerInDomain: e.target.checked ? 'true' : '' })}
+              />
+              Only committers from the scanned domain
+            </label>
+          </div>
+          <div>
+            <label className="block text-xs text-gray-400 mb-2 uppercase tracking-wider font-semibold">Date Based On</label>
+            <select
+              className="input"
+              value={filters.dateField || DEFAULT_DATE_FIELD}
+              onChange={(e) => applyFilters({ dateField: e.target.value === DEFAULT_DATE_FIELD ? '' : e.target.value })}
+            >
+              <option value="modified">File modified (last commit)</option>
+              <option value="detected">Detected (found by scan)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs text-gray-400 mb-2 uppercase tracking-wider font-semibold">Time Range</label>
+            <select
+              className="input"
+              value={filters.dateRange}
+              onChange={(e) => {
+                const val = e.target.value;
+                // Leaving "custom" drops its dates so they don't linger in the URL
+                applyFilters(val === 'custom' ? { dateRange: val } : { dateRange: val, dateFrom: '', dateTo: '' });
+              }}
+            >
+              {DATE_RANGES.map(r => <option key={r.value} value={r.value}>{r.label}</option>)}
+            </select>
+          </div>
+          {filters.dateRange === 'custom' && (
+            <>
+              <div>
+                <label className="block text-xs text-gray-400 mb-2 uppercase tracking-wider font-semibold">From</label>
+                <input
+                  type="date"
+                  className="input"
+                  value={filters.dateFrom}
+                  max={filters.dateTo || undefined}
+                  onChange={(e) => applyFilters({ dateFrom: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-gray-400 mb-2 uppercase tracking-wider font-semibold">To</label>
+                <input
+                  type="date"
+                  className="input"
+                  value={filters.dateTo}
+                  min={filters.dateFrom || undefined}
+                  onChange={(e) => applyFilters({ dateTo: e.target.value })}
+                />
+              </div>
+            </>
+          )}
         </div>
       </div>
 
@@ -768,10 +942,47 @@ export default function Findings() {
                               setSearchParams(newParams);
                             }}
                           >
-                            <span className="text-violet-400 font-bold">👤 Committer:</span>
+                            <span className="text-violet-400 font-bold">👤 Last committer:</span>
                             <span className="font-semibold">{finding.committerEmail}</span>
+                            {isEmailInDomain(finding.committerEmail, finding.scan?.domain?.name) && (
+                              <span title={`Email on ${finding.scan?.domain?.name}`}>🏢</span>
+                            )}
                           </span>
                         )}
+                        {(() => {
+                          // Earlier committers on the scanned domain: the reason a finding
+                          // matches "Only committers from the scanned domain" when the last
+                          // committer is an outsider.
+                          const domainName = finding.scan?.domain?.name;
+                          const insiders = (finding.committers || []).filter(c =>
+                            isEmailInDomain(c.email, domainName) &&
+                            c.email.toLowerCase() !== finding.committerEmail?.toLowerCase()
+                          );
+                          if (insiders.length === 0) return null;
+                          return (
+                            <span
+                              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-mono flex-wrap"
+                              style={{ background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.3)', color: '#6EE7B7' }}
+                              title={`Earlier committers to this file with an email on ${domainName} (Click an email to filter)`}
+                            >
+                              <span className="text-emerald-400 font-bold">🏢 {domainName} committer{insiders.length > 1 ? 's' : ''}:</span>
+                              {insiders.map((c, i) => (
+                                <span key={c.id} className="flex items-center">
+                                  <span
+                                    className="font-semibold cursor-pointer hover:underline"
+                                    onClick={() => {
+                                      setCommitterInput(c.email);
+                                      applyFilters({ committer: c.email });
+                                    }}
+                                  >
+                                    {c.email}
+                                  </span>
+                                  {i < insiders.length - 1 && <span className="text-emerald-600">,</span>}
+                                </span>
+                              ))}
+                            </span>
+                          );
+                        })()}
                         {finding.commitDate ? (
                           <span className="flex items-center gap-1 text-gray-300" title="Date of the last commit that modified this file on GitHub">
                             <span className="text-gray-500 uppercase tracking-wider" >File modified:</span>

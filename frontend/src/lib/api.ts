@@ -195,6 +195,42 @@ export interface Domain {
   };
 }
 
+/** Why GitHub failed a query after every retry. */
+export type IncompleteReason = 'rate_limited' | 'timeout' | 'unreachable' | 'error';
+
+/** A query a scan could not finish; it can be retried on its own. */
+export interface IncompleteQuery {
+  id: string;
+  label: string;
+  target: 'code' | 'commits' | 'issues';
+  reason: IncompleteReason;
+}
+
+const INCOMPLETE_REASON_LABELS: Record<IncompleteReason, string> = {
+  rate_limited: 'rate limited',
+  timeout: 'timed out',
+  unreachable: 'GitHub unreachable',
+  error: 'GitHub error',
+};
+
+/**
+ * Describes what a scan missed because GitHub failed requests after every
+ * retry (rate limits, timeouts, outages), or null when coverage was complete.
+ */
+export function describeScanGaps(
+  scan: Pick<Scan, 'incompleteQueries' | 'skippedFiles' | 'incompleteDetails'>
+): string | null {
+  const parts: string[] = [];
+  const q = scan.incompleteQueries ?? 0;
+  const f = scan.skippedFiles ?? 0;
+  if (q > 0) {
+    const reasons = Array.from(new Set((scan.incompleteDetails ?? []).map(d => INCOMPLETE_REASON_LABELS[d.reason] ?? 'GitHub error')));
+    parts.push(`${q} ${q === 1 ? 'query' : 'queries'} incomplete (${reasons.length ? reasons.join(', ') : 'GitHub errors'})`);
+  }
+  if (f > 0) parts.push(`${f} ${f === 1 ? 'file' : 'files'} not fetched`);
+  return parts.length ? parts.join(', ') : null;
+}
+
 export interface Scan {
   id: string;
   domainId: string;
@@ -208,6 +244,14 @@ export interface Scan {
   lowCount: number;
   infoCount: number;
   errorMessage?: string;
+  /** Queries that failed or lost result pages after every retry. */
+  incompleteQueries?: number;
+  /** Which queries those are and why; empty for scans made before this was tracked. */
+  incompleteDetails?: IncompleteQuery[];
+  /** True while this completed scan's incomplete queries are being retried. */
+  isRetrying?: boolean;
+  /** Code results whose content could not be fetched after every retry. */
+  skippedFiles?: number;
   createdAt: string;
   domain?: Domain;
   isActivelyRunning?: boolean;
@@ -398,6 +442,8 @@ export const scanAPI = {
   getAll: (params?: any) => api.get<{ scans: Scan[]; pagination: any }>('/scans', { params }),
   create: (data: { domainId: string }) => api.post<Scan>('/scans', data),
   cancel: (id: string) => api.delete(`/scans/${id}`),
+  retryIncomplete: (id: string) =>
+    api.post<{ scanId: string; queries: number }>(`/scans/${id}/retry-incomplete`),
 };
 
 export const findingsAPI = {
@@ -406,6 +452,8 @@ export const findingsAPI = {
   update: (id: string, data: Partial<Finding>) =>
     api.put<Finding>(`/findings/${id}`, data),
   getStats: (params?: any) => api.get<any>('/findings/stats', { params }),
+  getCommitters: (params?: { orgId?: string; domain?: string }) =>
+    api.get<{ email: string; count: number }[]>('/findings/committers', { params }),
 };
 
 export type LoginResponse =
@@ -461,7 +509,9 @@ export const adminAPI = {
   createOrganization: (data: Partial<Organization>) => api.post<Organization>('/admin/organizations', data),
   updateOrganization: (id: string, data: Partial<Organization>) =>
     api.put<Organization>(`/admin/organizations/${id}`, data),
-  deleteOrganization: (id: string) => api.delete(`/admin/organizations/${id}`),
+  /** withUsers: also delete the organization's member accounts (super admin). */
+  deleteOrganization: (id: string, withUsers = false) =>
+    api.delete(`/admin/organizations/${id}`, { params: withUsers ? { withUsers: 'true' } : undefined }),
 
   getUsers: (orgId?: string) =>
     api.get<ManagedUser[]>('/admin/users', { params: orgId ? { orgId } : undefined }),

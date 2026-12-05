@@ -113,7 +113,8 @@ export async function getOrganizations(req: Request, res: Response) {
     const withCounts = await Promise.all(
       orgs.map(async org => ({
         ...org,
-        findingCount: await prisma.finding.count({ where: { scan: { domain: { orgId: org.id } } } }),
+        // False positives were triaged away, so they don't count toward the total.
+        findingCount: await prisma.finding.count({ where: { falsePositive: false, scan: { domain: { orgId: org.id } } } }),
       }))
     );
 
@@ -239,26 +240,55 @@ export async function deleteOrganization(req: Request, res: Response) {
     const { id } = req.params;
     const org = await prisma.organization.findUnique({
       where: { id },
-      include: { _count: { select: { users: true, domains: true } } },
+      include: {
+        _count: { select: { users: true, domains: true } },
+        users: { select: { id: true, email: true } },
+      },
     });
     if (!org) return res.status(404).json({ error: 'Organization not found' });
 
-    if (org._count.users > 0) {
+    // The route is super-admin only. Members are removed together with the
+    // organization, but only when the caller says so explicitly, so a stray
+    // API call can't wipe accounts as a side effect.
+    const withUsers = req.query.withUsers === 'true';
+    if (org._count.users > 0 && !withUsers) {
       return res.status(409).json({
-        error: `Cannot delete: ${org._count.users} user(s) still belong to this organization. Reassign or delete them first.`,
+        error: `${org._count.users} user(s) still belong to this organization. Repeat with withUsers=true to delete them too.`,
+        users: org._count.users,
       });
     }
 
-    await prisma.organization.delete({ where: { id } });
+    const userIds = org.users.map(u => u.id);
+    await prisma.$transaction(async (tx) => {
+      if (userIds.length > 0) {
+        // Domains and scans cascade from their creator. Anything these users
+        // created outside this organization must survive, so hand it to the
+        // requester first; whatever is inside the organization goes with it.
+        await tx.domain.updateMany({
+          where: { userId: { in: userIds }, NOT: { orgId: id } },
+          data: { userId: req.user!.id },
+        });
+        await tx.scan.updateMany({
+          where: { userId: { in: userIds }, NOT: { domain: { orgId: id } } },
+          data: { userId: req.user!.id },
+        });
+        await tx.user.deleteMany({ where: { id: { in: userIds } } });
+      }
+      // Domains (and through them scans and findings) cascade from the organization
+      await tx.organization.delete({ where: { id } });
+    });
 
     await audit({
       userId: req.user?.id, actorEmail: req.user?.email,
       action: 'org.delete', targetType: 'organization', targetId: id,
-      detail: `${org.name} (${org._count.domains} domain(s) removed)`, ip: clientIp(req),
+      detail: `${org.name} (${org._count.domains} domain(s), ${userIds.length} user(s) removed${
+        userIds.length ? `: ${org.users.map(u => u.email).join(', ')}` : ''
+      })`,
+      ip: clientIp(req),
     });
-    logger.warn(`Organization deleted: ${org.name} by ${req.user?.email}`);
+    logger.warn(`Organization deleted: ${org.name} with ${userIds.length} user(s) by ${req.user?.email}`);
 
-    res.json({ message: 'Organization deleted' });
+    res.json({ message: 'Organization deleted', removed: { users: userIds.length, domains: org._count.domains } });
   } catch (error: any) {
     logger.error('Error deleting organization:', error);
     res.status(500).json({ error: 'Failed to delete organization' });

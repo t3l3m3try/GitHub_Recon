@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useCallback, useMemo, ReactNode } from 'react';
+import { createContext, useContext, useState, useCallback, useEffect, useMemo, ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useAuth } from './AuthContext';
 import { adminAPI, Organization } from '../lib/api';
@@ -19,6 +19,14 @@ const OrgFilterContext = createContext<OrgFilterContextValue | null>(null);
 
 const STORAGE_KEY = 'orgFilter';
 
+/**
+ * One cache entry for the organization list, shared by the header switcher,
+ * the Domains and Findings pages, and the Admin console. Any page that creates,
+ * renames or deletes an organization invalidates this key, so every dropdown
+ * picks up the change, including organizations that have no domains yet.
+ */
+export const ORGANIZATIONS_QUERY_KEY = ['organizations'] as const;
+
 export function OrgFilterProvider({ children }: { children: ReactNode }) {
   const { isSuperAdmin } = useAuth();
   const [orgId, setOrgIdState] = useState<string>(() => {
@@ -30,7 +38,7 @@ export function OrgFilterProvider({ children }: { children: ReactNode }) {
   });
 
   const { data: organizations } = useQuery({
-    queryKey: ['organizations-for-filter'],
+    queryKey: ORGANIZATIONS_QUERY_KEY,
     queryFn: async () => {
       const response = await adminAPI.getOrganizations();
       return response.data;
@@ -48,6 +56,14 @@ export function OrgFilterProvider({ children }: { children: ReactNode }) {
       // Ignore storage errors (private browsing, quota, etc.)
     }
   }, []);
+
+  // A remembered filter can point at an organization that has since been
+  // deleted; fall back to "All Organizations" instead of an empty, unnamed view.
+  useEffect(() => {
+    if (orgId && organizations && !organizations.some(o => o.id === orgId)) {
+      setOrgId('');
+    }
+  }, [orgId, organizations, setOrgId]);
 
   const value = useMemo<OrgFilterContextValue>(
     () => ({

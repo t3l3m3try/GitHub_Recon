@@ -188,6 +188,13 @@ model Scan {
   progressPercent Int        @default(0)
   currentPhase    String?
   progressDetails String?    // JSON serialized progress payload
+  // Coverage lost to GitHub being unreachable (network drop, sleep, 5xx) after
+  // retries. Non-zero on a COMPLETED scan means its results are partial.
+  incompleteQueries Int      @default(0) // queries that failed outright or lost result pages
+  // JSON array of {id, label, target, reason} for those queries, so the UI can
+  // say why and they can be retried on their own (POST /scans/:id/retry-incomplete).
+  incompleteDetails String?
+  skippedFiles      Int      @default(0) // code results whose content could not be fetched
   createdAt       DateTime   @default(now())
   findings        Finding[]
 

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { findingsAPI, scanAPI, domainAPI } from '../lib/api';
+import { findingsAPI, scanAPI, domainAPI, describeScanGaps } from '../lib/api';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
 import { AlertTriangle, TrendingUp, Shield, Clock, AlertCircle, X, Globe, ChevronDown, Building2 } from 'lucide-react';
 import { getMacroCategory } from '../utils/macroCategories';
@@ -91,8 +91,9 @@ export default function Dashboard() {
       if (selectedDomain) domainParam.domain = selectedDomain;
       if (orgId) domainParam.orgId = orgId;
       const [critRes, highRes] = await Promise.all([
-        findingsAPI.getAll({ criticality: 'CRITICAL', limit: 10, ...domainParam }),
-        findingsAPI.getAll({ criticality: 'HIGH', limit: 10, ...domainParam }),
+        // Triaged-away findings don't belong in a "what to fix next" list
+        findingsAPI.getAll({ criticality: 'CRITICAL', falsePositive: 'false', limit: 10, ...domainParam }),
+        findingsAPI.getAll({ criticality: 'HIGH', falsePositive: 'false', limit: 10, ...domainParam }),
       ]);
       const combined = [
         ...(critRes.data.findings || []),
@@ -323,7 +324,7 @@ export default function Dashboard() {
         </button>
 
         <button
-          onClick={() => navigate(`/findings?criticality=CRITICAL${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
+          onClick={() => navigate(`/findings?status=open&criticality=CRITICAL${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
           className="card hover:scale-[1.02] transition-all w-full text-left group"
           style={{ borderColor: 'rgba(239,68,68,0.15)' }}
         >
@@ -389,7 +390,7 @@ export default function Dashboard() {
               return (
                 <button
                   key={entry.key}
-                  onClick={() => navigate(`/findings?criticality=${entry.key}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
+                  onClick={() => navigate(`/findings?status=open&criticality=${entry.key}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
                   disabled={!isClickable}
                   title={isClickable ? `View ${entry.name} findings` : `No ${entry.name} findings`}
                   className="flex flex-col items-center justify-center p-4 rounded-lg border transition-all duration-200 group"
@@ -457,7 +458,7 @@ export default function Dashboard() {
                   <button
                     key={item.id}
                     onClick={() => {
-                      navigate(`/findings?type=MACRO_${item.id}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`);
+                      navigate(`/findings?status=open&type=MACRO_${item.id}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`);
                     }}
                     title={`View all ${item.name} findings`}
                     className="w-full flex items-center gap-3 p-2.5 rounded-lg border transition-all text-left group"
@@ -519,7 +520,7 @@ export default function Dashboard() {
               {topEmails.map((item: any, index: number) => (
                 <button
                   key={item.email}
-                  onClick={() => navigate(`/findings?search=${encodeURIComponent(item.email)}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
+                  onClick={() => navigate(`/findings?status=open&search=${encodeURIComponent(item.email)}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
                   title={`View findings for ${item.email}`}
                   className="w-full flex items-center justify-between p-3 rounded-lg border transition-all text-left group"
                   style={{ background: 'rgba(17,24,39,0.5)', borderColor: 'rgba(255,255,255,0.06)' }}
@@ -572,7 +573,7 @@ export default function Dashboard() {
                   return (
                     <button
                       key={finding.id}
-                      onClick={() => navigate(`/findings?repository=${encodeURIComponent(finding.repository)}&criticality=${finding.criticality}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
+                      onClick={() => navigate(`/findings?status=open&repository=${encodeURIComponent(finding.repository)}&criticality=${finding.criticality}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
                       title={`View ${finding.criticality.toLowerCase()} findings in ${finding.repository}`}
                       className="w-full p-3 rounded-lg border transition-all text-left group"
                       style={{ background: 'rgba(17,24,39,0.5)', borderColor: 'rgba(255,255,255,0.06)' }}
@@ -594,7 +595,7 @@ export default function Dashboard() {
                             <span
                               onClick={(e) => {
                                 e.stopPropagation();
-                                navigate(`/findings?type=${encodeURIComponent(finding.primaryType)}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`);
+                                navigate(`/findings?status=open&type=${encodeURIComponent(finding.primaryType)}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`);
                               }}
                               title={`Filter by ${finding.primaryType ? finding.primaryType.replace(/_/g, ' ') : 'UNKNOWN'}`}
                               className="px-2 py-0.5 rounded-md text-xs uppercase font-semibold text-violet-400 cursor-pointer hover:bg-violet-500/20 hover:border-violet-500/40 transition-colors"
@@ -678,7 +679,7 @@ export default function Dashboard() {
                   fill="url(#colorGradientRepos)"
                   radius={[0, 6, 6, 0]}
                   style={{ cursor: 'pointer' }}
-                  onClick={(data: any) => navigate(`/findings?repository=${encodeURIComponent(data.repository)}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
+                  onClick={(data: any) => navigate(`/findings?status=open&repository=${encodeURIComponent(data.repository)}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
                 />
                 <defs>
                   <linearGradient id="colorGradientRepos" x1="0" y1="0" x2="1" y2="0">
@@ -744,7 +745,7 @@ export default function Dashboard() {
                   fill="url(#colorGradientFiles)"
                   radius={[0, 6, 6, 0]}
                   style={{ cursor: 'pointer' }}
-                  onClick={(data: any) => navigate(`/findings?search=${encodeURIComponent(data.filePath)}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
+                  onClick={(data: any) => navigate(`/findings?status=open&search=${encodeURIComponent(data.filePath)}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
                 />
                 <defs>
                   <linearGradient id="colorGradientFiles" x1="0" y1="0" x2="1" y2="0">
@@ -810,7 +811,7 @@ export default function Dashboard() {
                   fill="url(#colorGradientCommitters)"
                   radius={[0, 6, 6, 0]}
                   style={{ cursor: 'pointer' }}
-                  onClick={(data: any) => navigate(`/findings?search=${encodeURIComponent(data.email)}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
+                  onClick={(data: any) => navigate(`/findings?status=open&committer=${encodeURIComponent(data.email)}${selectedDomain ? `&domain=${encodeURIComponent(selectedDomain)}` : ''}`)}
                 />
                 <defs>
                   <linearGradient id="colorGradientCommitters" x1="0" y1="0" x2="1" y2="0">
@@ -858,7 +859,7 @@ export default function Dashboard() {
                     key={org.orgId}
                     className="cursor-pointer hover:bg-white/[0.02] transition-colors"
                     style={{ borderBottom: '1px solid rgba(255,255,255,0.04)' }}
-                    onClick={() => navigate(`/findings?orgId=${org.orgId}`)}
+                    onClick={() => navigate(`/findings?status=open&orgId=${org.orgId}`)}
                   >
                     <td className="py-3 text-gray-200 font-medium text-sm">{org.orgName}</td>
                     <td className="py-3 text-white font-bold text-sm">{org.total}</td>
@@ -895,7 +896,7 @@ export default function Dashboard() {
               {scansData?.scans?.map((scan) => (
                 <tr
                   key={scan.id}
-                  onClick={() => scan.status === 'COMPLETED' && navigate(`/findings?scanId=${scan.id}`)}
+                  onClick={() => scan.status === 'COMPLETED' && navigate(`/findings?status=open&scanId=${scan.id}`)}
                   title={scan.status === 'COMPLETED' ? `View findings for this scan` : undefined}
                   className={`transition-colors ${scan.status === 'COMPLETED'
                     ? 'hover:bg-white/[0.02] cursor-pointer'
@@ -913,7 +914,10 @@ export default function Dashboard() {
                   </td>
                   <td className="py-3">
                     <span
-                      className={`px-2.5 py-1 rounded-md text-xs font-semibold ${scan.status === 'COMPLETED'
+                      title={scan.status === 'COMPLETED' ? describeScanGaps(scan) ?? undefined : scan.status === 'FAILED' ? scan.errorMessage ?? undefined : undefined}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold ${scan.status === 'COMPLETED' && describeScanGaps(scan)
+                        ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
+                        : scan.status === 'COMPLETED'
                         ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
                         : scan.status === 'RUNNING'
                           ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20 animate-subtle-pulse'
@@ -922,7 +926,7 @@ export default function Dashboard() {
                             : 'bg-gray-500/10 text-gray-400 border border-gray-500/20'
                         }`}
                     >
-                      {scan.status}
+                      {scan.status === 'COMPLETED' && describeScanGaps(scan) ? 'INCOMPLETE' : scan.status}
                     </span>
                   </td>
                   <td className="py-3 text-white font-bold text-sm">{scan.totalFindings}</td>

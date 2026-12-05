@@ -8,6 +8,7 @@ import {
   Role,
 } from '../lib/api';
 import { useAuth, PERM } from '../contexts/AuthContext';
+import { ORGANIZATIONS_QUERY_KEY } from '../contexts/OrgFilterContext';
 import {
   Building2, Users, Plus, Trash2, Pencil, KeyRound, Unlock, Copy, Check,
   ShieldAlert, X, Loader2, AlertTriangle, ScrollText, Ban, CheckCircle2,
@@ -103,7 +104,7 @@ export default function Admin() {
   });
 
   const { data: orgs, isLoading: orgsLoading } = useQuery({
-    queryKey: ['admin-orgs'],
+    queryKey: ORGANIZATIONS_QUERY_KEY,
     queryFn: async () => (await adminAPI.getOrganizations()).data,
     enabled: can(PERM.ORG_MANAGE),
   });
@@ -114,7 +115,7 @@ export default function Admin() {
   });
 
   const invalidate = () => {
-    queryClient.invalidateQueries({ queryKey: ['admin-orgs'] });
+    queryClient.invalidateQueries({ queryKey: ORGANIZATIONS_QUERY_KEY });
     queryClient.invalidateQueries({ queryKey: ['admin-users'] });
   };
 
@@ -233,7 +234,7 @@ function OrganizationsTab({
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => adminAPI.deleteOrganization(id),
+    mutationFn: ({ id, withUsers }: { id: string; withUsers: boolean }) => adminAPI.deleteOrganization(id, withUsers),
     onSuccess: onChanged,
     onError,
   });
@@ -280,15 +281,23 @@ function OrganizationsTab({
                 {isSuperAdmin && (
                   <button
                     className="btn btn-danger !px-2.5 !py-1.5 disabled:opacity-30"
-                    disabled={deleteMutation.isPending || (org._count?.users ?? 0) > 0}
-                    title={
-                      (org._count?.users ?? 0) > 0
-                        ? 'Reassign or remove its users first'
-                        : 'Delete organization'
-                    }
+                    disabled={deleteMutation.isPending}
+                    title="Delete organization"
                     onClick={() => {
-                      if (confirm(`Delete organization "${org.name}"? Its domains and findings will be removed.`)) {
-                        deleteMutation.mutate(org.id);
+                      const users = org._count?.users ?? 0;
+                      const domains = org._count?.domains ?? 0;
+                      const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+                      const lines = [
+                        `Delete organization "${org.name}"?`,
+                        '',
+                        'This permanently removes:',
+                        `• ${plural(domains, 'domain')} with all their scans and findings`,
+                        ...(users > 0 ? [`• ${plural(users, 'user account')} belonging to this organization`] : []),
+                        '',
+                        'This cannot be undone.',
+                      ];
+                      if (confirm(lines.join('\n'))) {
+                        deleteMutation.mutate({ id: org.id, withUsers: users > 0 });
                       }
                     }}
                   >
